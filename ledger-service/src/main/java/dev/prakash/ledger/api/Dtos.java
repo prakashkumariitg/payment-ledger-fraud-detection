@@ -1,0 +1,79 @@
+package dev.prakash.ledger.api;
+
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.Map;
+
+import dev.prakash.ledger.account.Account;
+import dev.prakash.ledger.posting.Transfer;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.Size;
+
+/**
+ * JSON shapes of the public API, matching contracts/ledger-openapi.yaml. Field names become snake_case
+ * (spring.jackson.property-naming-strategy). Kept separate from internal records so the API stays stable when
+ * internals change, and so we expose exactly the fields we choose (e.g. never the account's internal type).
+ */
+public final class Dtos {
+
+    private Dtos() {
+    }
+
+    public record CreateAccountRequest(
+            @NotBlank @Size(max = 200) String ownerName,
+            @NotNull String currency,
+            Map<String, String> metadata) {
+    }
+
+    public record CreateTransferRequest(
+            @NotBlank String sourceAccountId,
+            @NotBlank String destinationAccountId,
+            @NotNull @Positive Long amount,
+            @NotNull String currency,
+            @Size(max = 500) String description,
+            Map<String, String> metadata) {
+    }
+
+    public record AccountResponse(
+            String id, String ownerName, String currency, String status, Map<String, String> metadata,
+            OffsetDateTime createdAt) {
+
+        static AccountResponse from(Account a) {
+            return new AccountResponse(a.id(), a.ownerName(), a.currency(), a.status(), a.metadata(), a.createdAt());
+        }
+    }
+
+    public record BalanceResponse(
+            String accountId, String currency, long posted, long pendingDebits, long available,
+            OffsetDateTime asOf) {
+    }
+
+    public record RiskReason(String code, String detail) {
+    }
+
+    public record RiskAssessment(
+            String decision, Double score, String source, String modelVersion, List<RiskReason> reasons) {
+    }
+
+    public record TransferResponse(
+            String id, String sourceAccountId, String destinationAccountId, long amount, String currency,
+            String status, String description, RiskAssessment risk, OffsetDateTime holdExpiresAt,
+            Map<String, String> metadata, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
+
+        static TransferResponse from(Transfer t) {
+            RiskAssessment risk = new RiskAssessment(
+                    t.riskDecision() == null ? "approve" : t.riskDecision(), null,
+                    t.riskSource() == null ? "rules_fallback" : t.riskSource(), null, List.of());
+            return new TransferResponse(t.id(), t.sourceAccountId(), t.destinationAccountId(), t.amount(),
+                    t.currency(), t.status(), t.description(), risk, null, t.metadata(), t.createdAt(),
+                    t.updatedAt());
+        }
+    }
+
+    /** RFC 9457 problem details, plus our stable machine-readable {@code code}. */
+    public record Problem(String type, String title, int status, String code, String detail) {
+    }
+}
