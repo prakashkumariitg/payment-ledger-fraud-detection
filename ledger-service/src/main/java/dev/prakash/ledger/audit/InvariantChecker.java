@@ -2,6 +2,7 @@ package dev.prakash.ledger.audit;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
@@ -66,15 +67,33 @@ public class InvariantChecker {
                 .list()
                 .forEach(violations::add);
 
-        // 4. Blocked transfers moved no money.
+        // 4. Transfers that are not posted (held, voided, expired, blocked) moved no money.
         jdbc.sql("""
                 SELECT DISTINCT t.id, t.status
                   FROM transfers t
                   JOIN journal_entries e ON e.transfer_id = t.id
-                 WHERE t.status = 'blocked'
+                 WHERE t.status <> 'posted'
                 """)
                 .query((rs, n) -> rs.getString("status") + " transfer " + rs.getString("id") + " has entries")
                 .list()
+                .forEach(violations::add);
+
+        // 5. No user account has reserved more than it holds: posted - pending_debits >= 0.
+        jdbc.sql("""
+                SELECT a.id,
+                       COALESCE((SELECT SUM(CASE e.direction WHEN 'credit' THEN e.amount ELSE -e.amount END)
+                                   FROM journal_entries e WHERE e.account_id = a.id), 0)
+                     - COALESCE((SELECT SUM(t.amount) FROM transfers t
+                                  WHERE t.source_account_id = a.id AND t.status = 'held'
+                                    AND t.hold_expires_at > now()), 0) AS available
+                  FROM accounts a
+                 WHERE a.type = 'user'
+                """)
+                .query((rs, n) -> rs.getLong("available") < 0
+                        ? "user account " + rs.getString("id") + " has negative available balance: "
+                                + rs.getLong("available")
+                        : null)
+                .list().stream().filter(Objects::nonNull)
                 .forEach(violations::add);
 
         return violations;

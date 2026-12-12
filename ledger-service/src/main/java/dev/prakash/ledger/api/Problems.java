@@ -9,15 +9,18 @@ import org.springframework.http.HttpStatus;
 /** Error code → HTTP status and RFC 9457 body, shared by the error handler and stored idempotent responses. */
 public final class Problems {
 
-    private static final Map<String, String> TITLES = Map.of(
-            "validation_error", "Validation error",
-            "not_found", "Not found",
-            "insufficient_funds", "Insufficient funds",
-            "currency_mismatch", "Currency mismatch",
-            "same_account", "Same account",
-            "account_not_active", "Account not active",
-            "idempotency_request_in_progress", "Request in progress",
-            "idempotency_key_reused", "Idempotency key reused");
+    private static final Map<String, String> TITLES = Map.ofEntries(
+            Map.entry("validation_error", "Validation error"),
+            Map.entry("not_found", "Not found"),
+            Map.entry("insufficient_funds", "Insufficient funds"),
+            Map.entry("currency_mismatch", "Currency mismatch"),
+            Map.entry("same_account", "Same account"),
+            Map.entry("account_not_active", "Account not active"),
+            Map.entry("transfer_not_held", "Transfer not held"),
+            Map.entry("transfer_not_reversible", "Transfer not reversible"),
+            Map.entry("already_reversed", "Already reversed"),
+            Map.entry("idempotency_request_in_progress", "Request in progress"),
+            Map.entry("idempotency_key_reused", "Idempotency key reused"));
 
     private Problems() {
     }

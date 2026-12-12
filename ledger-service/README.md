@@ -2,7 +2,7 @@
 
 Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testcontainers
 
-## What works so far (15 Dec 2026)
+## What works so far (18 Dec 2026)
 
 - **HTTP API** matching `contracts/ledger-openapi.yaml`: `POST /v1/accounts`, `GET /v1/accounts/{id}`,
   `GET /v1/accounts/{id}/balance`, `POST /v1/transfers`, `GET /v1/transfers/{id}`. snake_case JSON; errors are
@@ -26,15 +26,29 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
   - Same key + different request → `422 idempotency_key_reused` (SHA-256 fingerprint of method, path, body).
   - Stores successes and business failures (404/422); releases the key on 400s and unexpected errors.
   - Keys stuck `in_progress` > 30 s (crashed request) are taken over; keys expire after 24 h; hourly cleanup.
-- Not yet: auth (the idempotency owner is a placeholder until then), holds, risk decisions (every transfer is
-  approved by a placeholder until 23 Dec).
+- **Holds (two-phase transfers, TigerBeetle-style):** a transfer can be `held` (funds reserved, no entries), then
+  `POST /v1/transfers/{id}/post` or `/void` (idempotent), or it **expires** after 24 h.
+  - `available = posted - pending_debits`; the funds check uses `available`.
+  - **Lazy expiry:** pending only counts holds whose expiry is in the future, and post/void check expiry
+    themselves, so balances are right even if the expiry job (every minute) is late.
+  - Post / void / expiry can't both win: accounts locked in sorted order, then the transfer row, then re-check.
+- **Blocked** transfers are recorded with the fraud decision and reasons but move nothing.
+- **Reversals** (internal, for disputes/refunds): a new opposite transfer whose entries reference the originals
+  (`reverses_entry_id`); the original is untouched; at most once (unique index); needs funds.
+- **Risk seam:** `RiskDecider` decides approve / hold / block **before any lock is taken**. Placeholder approves
+  everything; the real risk service plugs in on 23 Dec.
+- Not yet: auth (the idempotency owner is a placeholder until then), the real risk service (23 Dec).
 
 ## Tests
 
-26 tests against a real Postgres (Testcontainers):
+38 tests against a real Postgres (Testcontainers):
 
 | Test | Proves |
 |---|---|
+| `HoldsTest.postAndVoidRacingOnTheSameHoldHaveExactlyOneWinner` | 20 rounds of post vs void at the same instant: exactly one wins every time |
+| `HoldsTest.expiredHoldStopsReservingAndCannotBePostedEvenBeforeTheJobRuns` | Lazy expiry: correct before the job runs; the job only tidies status |
+| `HoldsTest` (8 more) | Reservation without entries, spending limited to available, post, void, block, reversal rules |
+| `HoldsApiTest` (2) | Held lifecycle over HTTP with real risk fields; idempotent post replay; 400/404/422 |
 | `IdempotencyApiTest.hundredSimultaneousDuplicatesProduceExactlyOneTransfer` | 100 identical requests at once → exactly 1 transfer; every 201 is byte-identical, the rest are 409 |
 | `IdempotencyApiTest` (5 more) | Byte-identical replay; key reuse rejected; stored 422 replayed even after deposit; 400 doesn't burn the key; accounts too |
 | `IdempotencyServiceTest` (5) | Stale `in_progress` takeover after 30 s; 24 h expiry; errors release the key; fingerprint ignores key order; purge |
@@ -58,4 +72,4 @@ The service runs in UTC by design.
 
 ## Next
 
-Entries/transfer listing, holds (Fri 18), risk service integration (Wed 23), auth (January).
+Risk service integration with timeout + circuit breaker + rules fallback (Wed 23), entries/transfer listing, auth (January).

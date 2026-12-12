@@ -1,5 +1,7 @@
 package dev.prakash.ledger.api;
 
+import java.util.Map;
+
 import dev.prakash.ledger.api.Dtos.CreateTransferRequest;
 import dev.prakash.ledger.api.Dtos.TransferResponse;
 import dev.prakash.ledger.idempotency.IdempotencyService;
@@ -38,6 +40,28 @@ public class TransferController {
                 () -> TransferResponse.from(posting.post(new PostTransferCommand(body.sourceAccountId(),
                         body.destinationAccountId(), body.amount(), body.currency(), body.description(),
                         body.metadata())).transfer()))
+                .toResponseEntity();
+    }
+
+    /** Fraud reviewer approves a held transfer. (Scope ledger:review once auth exists.) */
+    @PostMapping("/{transferId}/post")
+    public ResponseEntity<String> postHeld(
+            @RequestHeader("Idempotency-Key") String idempotencyKey, @PathVariable String transferId) {
+        IdempotencyKeys.validate(idempotencyKey);
+        return idempotency.execute(IdempotencyKeys.OWNER_UNTIL_AUTH, idempotencyKey, "POST",
+                "/v1/transfers/" + transferId + "/post", Map.of(), 200,
+                () -> TransferResponse.from(posting.postHeld(transferId).transfer()))
+                .toResponseEntity();
+    }
+
+    /** Fraud reviewer rejects a held transfer: the reserved funds are released. */
+    @PostMapping("/{transferId}/void")
+    public ResponseEntity<String> voidHeld(
+            @RequestHeader("Idempotency-Key") String idempotencyKey, @PathVariable String transferId) {
+        IdempotencyKeys.validate(idempotencyKey);
+        return idempotency.execute(IdempotencyKeys.OWNER_UNTIL_AUTH, idempotencyKey, "POST",
+                "/v1/transfers/" + transferId + "/void", Map.of(), 200,
+                () -> TransferResponse.from(posting.voidHeld(transferId).transfer()))
                 .toResponseEntity();
     }
 

@@ -10,6 +10,7 @@ import dev.prakash.ledger.api.Dtos.AccountResponse;
 import dev.prakash.ledger.api.Dtos.BalanceResponse;
 import dev.prakash.ledger.api.Dtos.CreateAccountRequest;
 import dev.prakash.ledger.idempotency.IdempotencyService;
+import dev.prakash.ledger.posting.Balance;
 import dev.prakash.ledger.posting.PostingService;
 
 import jakarta.validation.Valid;
@@ -58,9 +59,8 @@ public class AccountController {
     @GetMapping("/{accountId}/balance")
     public BalanceResponse balance(@PathVariable String accountId) {
         Account account = accounts.get(accountId);
-        long posted = posting.balanceOf(account.id());
-        long pendingDebits = 0;   // held transfers arrive on Fri 18 Dec
-        return new BalanceResponse(account.id(), account.currency(), posted, pendingDebits, posted - pendingDebits,
+        Balance b = posting.balance(account.id());
+        return new BalanceResponse(account.id(), account.currency(), b.posted(), b.pendingDebits(), b.available(),
                 OffsetDateTime.now(ZoneOffset.UTC));
     }
 }

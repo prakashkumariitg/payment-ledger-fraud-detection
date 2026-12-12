@@ -1,6 +1,9 @@
 package dev.prakash.ledger.posting;
 
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import dev.prakash.ledger.account.Account;
 import dev.prakash.ledger.account.AccountRepository;
@@ -8,19 +11,28 @@ import dev.prakash.ledger.account.AccountType;
 import dev.prakash.ledger.common.Ids;
 import dev.prakash.ledger.common.LedgerException;
 import dev.prakash.ledger.common.Metadata;
+import dev.prakash.ledger.risk.RiskDecider;
+import dev.prakash.ledger.risk.RiskDecision;
+import dev.prakash.ledger.risk.RiskRequest;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Posts a transfer as a balanced pair of journal entries: a DEBIT on the source and a CREDIT on the destination,
- * for the same amount. Everything happens in one database transaction, so either the transfer and both entries are
- * saved, or nothing is. The database also refuses to commit an unbalanced transfer (deferred trigger in V1).
+ * Creates and resolves transfers. A transfer's life:
  *
- * <p>Concurrency: both accounts are row-locked (SELECT ... FOR UPDATE) in sorted id order before the balance is read,
- * so parallel transfers from one account can't overdraw it, and opposite transfers can't deadlock.
+ * <pre>
+ *   approve ─► posted                       (debit + credit written now)
+ *   hold    ─► held ─► posted | voided | expired   (funds reserved; no entries until posted)
+ *   block   ─► blocked                      (recorded; nothing moves)
+ * </pre>
  *
- * <p>Not yet handled here (planned): idempotency keys (Tue 15), holds (Fri 18), fraud decisions (Wed 23).
+ * <p>Concurrency: accounts are row-locked in sorted id order (no overdraft, no deadlock); resolving a hold also
+ * locks the transfer row and re-checks its status, so post / void / expiry can't both win.
+ *
+ * <p>The fraud decision is fetched BEFORE any lock is taken: slow work never happens while holding locks.
  */
 @Service
 public class PostingService {
@@ -28,53 +40,113 @@ public class PostingService {
     private final AccountRepository accounts;
     private final TransferRepository transfers;
     private final JournalEntryRepository entries;
+    private final RiskDecider risk;
+    private final TransactionTemplate tx;
+    private final Duration holdFor;
 
-    public PostingService(AccountRepository accounts, TransferRepository transfers, JournalEntryRepository entries) {
+    public PostingService(AccountRepository accounts, TransferRepository transfers, JournalEntryRepository entries,
+            RiskDecider risk, TransactionTemplate tx, @Value("${ledger.holds.ttl:PT24H}") Duration holdFor) {
         this.accounts = accounts;
         this.transfers = transfers;
         this.entries = entries;
+        this.risk = risk;
+        this.tx = tx;
+        this.holdFor = holdFor;
     }
 
-    @Transactional
+    /** Creates a transfer: asks the fraud check first, then posts, holds or blocks it. */
     public PostedTransfer post(PostTransferCommand cmd) {
         validate(cmd);
+        RiskDecision decision = risk.decide(new RiskRequest(cmd.sourceAccountId(), cmd.destinationAccountId(),
+                cmd.amount(), cmd.currency()));
+        return tx.execute(status -> record(cmd, decision));
+    }
 
-        // 1. Lock both accounts, always in sorted id order, so two opposite transfers (A->B and B->A) can't deadlock.
-        //    Transfers touching the same account now run one at a time; others still run in parallel.
+    private PostedTransfer record(PostTransferCommand cmd, RiskDecision decision) {
         lockInOrder(cmd.sourceAccountId(), cmd.destinationAccountId());
-
-        // 2. Read them only after locking, so status and balance can't change under us until we commit.
         Account source = requireActive(cmd.sourceAccountId());
         Account destination = requireActive(cmd.destinationAccountId());
         if (!source.currency().equals(cmd.currency()) || !destination.currency().equals(cmd.currency())) {
             throw new LedgerException("currency_mismatch", "both accounts must hold " + cmd.currency());
         }
 
-        // 3. User accounts may not go negative. System accounts (money entering/leaving the ledger) may.
-        if (source.type() == AccountType.USER) {
-            long balance = entries.balanceOf(source.id());
-            if (balance < cmd.amount()) {
-                throw new LedgerException("insufficient_funds",
-                        "available balance " + balance + " is less than amount " + cmd.amount());
-            }
+        String transferId = Ids.newTransferId();
+        if (decision.isBlock()) {   // recorded for the audit trail; no money moves, so no funds check
+            transfers.insert(newTransfer(transferId, cmd, "blocked", decision));
+            return new PostedTransfer(transfers.findById(transferId).orElseThrow(), List.of());
         }
 
-        String transferId = Ids.newTransferId();
-        // Placeholder decision until the risk service is wired in (Wed 23 Dec): approve everything.
-        transfers.insert(new Transfer(transferId, source.id(), destination.id(), cmd.amount(), cmd.currency(),
-                "posted", cmd.description(), "approve", "rules_fallback", cmd.metadata(), null, null));
+        requireAvailable(source, cmd.amount());
+        if (decision.isHold()) {    // reserve: counted in pending_debits until posted, voided or expired
+            transfers.insert(newTransfer(transferId, cmd, "held", decision), holdFor);
+            return new PostedTransfer(transfers.findById(transferId).orElseThrow(), List.of());
+        }
 
-        // The two sides of the posting. Same amount, opposite directions: they sum to zero.
-        JournalEntry debit = new JournalEntry(Ids.newEntryId(), transferId, source.id(), Direction.DEBIT,
-                cmd.amount(), cmd.currency(), null, null);
-        JournalEntry credit = new JournalEntry(Ids.newEntryId(), transferId, destination.id(), Direction.CREDIT,
-                cmd.amount(), cmd.currency(), null, null);
-        entries.insert(debit);
-        entries.insert(credit);
+        transfers.insert(newTransfer(transferId, cmd, "posted", decision));
+        writeEntries(transferId, source.id(), destination.id(), cmd.amount(), cmd.currency(), null);
+        return new PostedTransfer(transfers.findById(transferId).orElseThrow(), entries.findByTransferId(transferId));
+    }
 
-        Transfer saved = transfers.findById(transferId).orElseThrow();
-        List<JournalEntry> written = entries.findByTransferId(transferId);
-        return new PostedTransfer(saved, written);
+    /** Reviewer approves a held transfer: the reserved money moves now. */
+    @Transactional
+    public PostedTransfer postHeld(String transferId) {
+        Transfer t = lockHeld(transferId);
+        requireActive(t.sourceAccountId());
+        requireActive(t.destinationAccountId());
+        // No funds check needed: the amount was reserved, so available stays >= 0 when it becomes posted.
+        writeEntries(t.id(), t.sourceAccountId(), t.destinationAccountId(), t.amount(), t.currency(), null);
+        transfers.updateStatus(t.id(), "posted");
+        return new PostedTransfer(transfers.findById(t.id()).orElseThrow(), entries.findByTransferId(t.id()));
+    }
+
+    /** Reviewer rejects a held transfer: the reservation is released; nothing ever moved. */
+    @Transactional
+    public PostedTransfer voidHeld(String transferId) {
+        Transfer t = lockHeld(transferId);
+        transfers.updateStatus(t.id(), "voided");
+        return new PostedTransfer(transfers.findById(t.id()).orElseThrow(), List.of());
+    }
+
+    /** Tidies the status column of overdue holds. Correctness does not depend on this running on time. */
+    @Transactional
+    public int expireDueHolds() {
+        return transfers.expireDueHolds();
+    }
+
+    /**
+     * Undoes a posted transfer with a NEW opposite transfer whose entries point at the originals
+     * (reverses_entry_id). The original and its entries are never changed. Internal: used by disputes/refunds,
+     * deliberately not exposed to API clients or the AI agent.
+     */
+    @Transactional
+    public PostedTransfer reverse(String transferId, String reason) {
+        Transfer original = transfers.findById(transferId)
+                .orElseThrow(() -> LedgerException.notFound("transfer", transferId));
+        lockInOrder(original.sourceAccountId(), original.destinationAccountId());
+        original = transfers.lockById(transferId).orElseThrow();
+        if (!"posted".equals(original.status()) || original.reversesTransferId() != null) {
+            throw new LedgerException("transfer_not_reversible",
+                    "only posted, non-reversal transfers can be reversed; this one is " + original.status());
+        }
+        if (transfers.findReversalOf(transferId).isPresent()) {
+            throw new LedgerException("already_reversed", "transfer " + transferId + " was already reversed");
+        }
+        // The money goes back from the original destination, so it must still have it.
+        requireAvailable(requireActive(original.destinationAccountId()), original.amount());
+
+        String reversalId = Ids.newTransferId();
+        transfers.insert(new Transfer(reversalId, original.destinationAccountId(), original.sourceAccountId(),
+                original.amount(), original.currency(), "posted", "Reversal of " + transferId + ": " + reason,
+                null, null, transferId, Map.of(), null, null));
+        List<JournalEntry> written = new ArrayList<>();
+        for (JournalEntry e : entries.findByTransferId(transferId)) {
+            Direction opposite = e.direction() == Direction.DEBIT ? Direction.CREDIT : Direction.DEBIT;
+            JournalEntry reversal = new JournalEntry(Ids.newEntryId(), reversalId, e.accountId(), opposite,
+                    e.amount(), e.currency(), e.id(), null);
+            entries.insert(reversal);
+            written.add(reversal);
+        }
+        return new PostedTransfer(transfers.findById(reversalId).orElseThrow(), entries.findByTransferId(reversalId));
     }
 
     @Transactional(readOnly = true)
@@ -85,6 +157,53 @@ public class PostingService {
     @Transactional(readOnly = true)
     public long balanceOf(String accountId) {
         return entries.balanceOf(accountId);
+    }
+
+    @Transactional(readOnly = true)
+    public Balance balance(String accountId) {
+        return new Balance(entries.balanceOf(accountId), transfers.pendingDebits(accountId));
+    }
+
+    // ---- helpers ------------------------------------------------------------------------------------------------
+
+    /** Locks accounts (sorted) then the transfer row, and checks it is still a live hold. */
+    private Transfer lockHeld(String transferId) {
+        Transfer t = transfers.findById(transferId)
+                .orElseThrow(() -> LedgerException.notFound("transfer", transferId));
+        lockInOrder(t.sourceAccountId(), t.destinationAccountId());
+        t = transfers.lockById(transferId).orElseThrow();
+        if (!t.isHeld()) {
+            throw new LedgerException("transfer_not_held", "transfer " + transferId + " is " + t.status());
+        }
+        if (transfers.holdExpired(transferId)) {   // lazy expiry: don't wait for the job
+            throw new LedgerException("transfer_not_held",
+                    "the hold on transfer " + transferId + " expired at " + t.holdExpiresAt());
+        }
+        return t;
+    }
+
+    private void requireAvailable(Account account, long amount) {
+        if (account.type() != AccountType.USER) {
+            return;   // system accounts may go negative
+        }
+        Balance b = new Balance(entries.balanceOf(account.id()), transfers.pendingDebits(account.id()));
+        if (b.available() < amount) {
+            throw new LedgerException("insufficient_funds",
+                    "available balance " + b.available() + " is less than amount " + amount);
+        }
+    }
+
+    private void writeEntries(String transferId, String source, String destination, long amount, String currency,
+            String reverses) {
+        entries.insert(new JournalEntry(Ids.newEntryId(), transferId, source, Direction.DEBIT, amount, currency,
+                reverses, null));
+        entries.insert(new JournalEntry(Ids.newEntryId(), transferId, destination, Direction.CREDIT, amount,
+                currency, reverses, null));
+    }
+
+    private static Transfer newTransfer(String id, PostTransferCommand cmd, String status, RiskDecision decision) {
+        return new Transfer(id, cmd.sourceAccountId(), cmd.destinationAccountId(), cmd.amount(), cmd.currency(),
+                status, cmd.description(), decision, null, null, cmd.metadata(), null, null);
     }
 
     private static void validate(PostTransferCommand cmd) {
@@ -106,6 +225,7 @@ public class PostingService {
         Metadata.validate(cmd.metadata());
     }
 
+    /** Always lock in sorted id order, so two opposite transfers can't deadlock. */
     private void lockInOrder(String a, String b) {
         String first = a.compareTo(b) < 0 ? a : b;
         String second = first.equals(a) ? b : a;

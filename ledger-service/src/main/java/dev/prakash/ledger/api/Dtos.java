@@ -64,12 +64,14 @@ public final class Dtos {
             Map<String, String> metadata, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
 
         static TransferResponse from(Transfer t) {
-            RiskAssessment risk = new RiskAssessment(
-                    t.riskDecision() == null ? "approve" : t.riskDecision(), null,
-                    t.riskSource() == null ? "rules_fallback" : t.riskSource(), null, List.of());
+            RiskAssessment risk = t.risk() == null
+                    ? new RiskAssessment("approve", null, "rules_fallback", null, List.of())
+                    : new RiskAssessment(t.risk().decision(), t.risk().score(), t.risk().source(),
+                            t.risk().modelVersion(),
+                            t.risk().reasons().stream().map(r -> new RiskReason(r.code(), r.detail())).toList());
             return new TransferResponse(t.id(), t.sourceAccountId(), t.destinationAccountId(), t.amount(),
-                    t.currency(), t.status(), t.description(), risk, null, t.metadata(), t.createdAt(),
-                    t.updatedAt());
+                    t.currency(), t.status(), t.description(), risk, t.holdExpiresAt(), t.metadata(),
+                    t.createdAt(), t.updatedAt());
         }
     }
 
