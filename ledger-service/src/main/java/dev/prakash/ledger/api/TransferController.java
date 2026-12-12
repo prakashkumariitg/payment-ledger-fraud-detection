@@ -1,11 +1,9 @@
 package dev.prakash.ledger.api;
 
-import java.net.URI;
-
 import dev.prakash.ledger.api.Dtos.CreateTransferRequest;
 import dev.prakash.ledger.api.Dtos.TransferResponse;
+import dev.prakash.ledger.idempotency.IdempotencyService;
 import dev.prakash.ledger.posting.PostTransferCommand;
-import dev.prakash.ledger.posting.PostedTransfer;
 import dev.prakash.ledger.posting.PostingService;
 
 import jakarta.validation.Valid;
@@ -24,20 +22,23 @@ import org.springframework.web.bind.annotation.RestController;
 public class TransferController {
 
     private final PostingService posting;
+    private final IdempotencyService idempotency;
 
-    public TransferController(PostingService posting) {
+    public TransferController(PostingService posting, IdempotencyService idempotency) {
         this.posting = posting;
+        this.idempotency = idempotency;
     }
 
     @PostMapping
-    public ResponseEntity<TransferResponse> create(
+    public ResponseEntity<String> create(
             @RequestHeader("Idempotency-Key") String idempotencyKey,
             @Valid @RequestBody CreateTransferRequest body) {
         IdempotencyKeys.validate(idempotencyKey);
-        PostedTransfer result = posting.post(new PostTransferCommand(body.sourceAccountId(),
-                body.destinationAccountId(), body.amount(), body.currency(), body.description(), body.metadata()));
-        return ResponseEntity.created(URI.create("/v1/transfers/" + result.transfer().id()))
-                .body(TransferResponse.from(result.transfer()));
+        return idempotency.execute(IdempotencyKeys.OWNER_UNTIL_AUTH, idempotencyKey, "POST", "/v1/transfers", body, 201,
+                () -> TransferResponse.from(posting.post(new PostTransferCommand(body.sourceAccountId(),
+                        body.destinationAccountId(), body.amount(), body.currency(), body.description(),
+                        body.metadata())).transfer()))
+                .toResponseEntity();
     }
 
     @GetMapping("/{transferId}")

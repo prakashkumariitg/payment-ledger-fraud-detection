@@ -2,7 +2,7 @@
 
 Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testcontainers
 
-## What works so far (14 Dec 2026)
+## What works so far (15 Dec 2026)
 
 - **HTTP API** matching `contracts/ledger-openapi.yaml`: `POST /v1/accounts`, `GET /v1/accounts/{id}`,
   `GET /v1/accounts/{id}/balance`, `POST /v1/transfers`, `GET /v1/transfers/{id}`. snake_case JSON; errors are
@@ -18,15 +18,26 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
 - **Invariant checker** (`InvariantChecker`): verifies the books from raw entries — ledger sums to 0, no negative
   user balance, every posted transfer has its debit/credit pair.
 - Money is `bigint` paise (decimal amounts are rejected); IDs are prefixed ULIDs (`acc_`, `trf_`, `ent_`).
-- Not yet: idempotency storage (Tue 15 — the `Idempotency-Key` header is already required), auth, holds, risk
-  decisions (every transfer is approved by a placeholder until 23 Dec).
+- **Idempotency keys** (`IdempotencyService`): a retry with the same `Idempotency-Key` replays the stored response
+  byte-for-byte (`Idempotent-Replayed: true`) and never moves money twice.
+  - Claim with `INSERT ... ON CONFLICT DO NOTHING`: the unique key picks exactly one winner among simultaneous
+    duplicates; the rest get a replay or `409 idempotency_request_in_progress`.
+  - The work and "mark completed with this response" commit in **one transaction**.
+  - Same key + different request → `422 idempotency_key_reused` (SHA-256 fingerprint of method, path, body).
+  - Stores successes and business failures (404/422); releases the key on 400s and unexpected errors.
+  - Keys stuck `in_progress` > 30 s (crashed request) are taken over; keys expire after 24 h; hourly cleanup.
+- Not yet: auth (the idempotency owner is a placeholder until then), holds, risk decisions (every transfer is
+  approved by a placeholder until 23 Dec).
 
 ## Tests
 
-15 tests against a real Postgres (Testcontainers):
+26 tests against a real Postgres (Testcontainers):
 
 | Test | Proves |
 |---|---|
+| `IdempotencyApiTest.hundredSimultaneousDuplicatesProduceExactlyOneTransfer` | 100 identical requests at once → exactly 1 transfer; every 201 is byte-identical, the rest are 409 |
+| `IdempotencyApiTest` (5 more) | Byte-identical replay; key reuse rejected; stored 422 replayed even after deposit; 400 doesn't burn the key; accounts too |
+| `IdempotencyServiceTest` (5) | Stale `in_progress` takeover after 30 s; 24 h expiry; errors release the key; fingerprint ignores key order; purge |
 | `ConcurrencyTest.fiftyParallelTransfersNeverOverdrawTheAccount` | 50 parallel ₹100 transfers from ₹1,000: exactly 10 succeed, balance ends at 0 (without the lock: 13 succeeded, balance −₹300) |
 | `ConcurrencyTest.hundredOppositeTransfersAtOnceDoNotDeadlock` | Sorted lock order: 100 A→B / B→A transfers, 0 deadlocks |
 | `InvariantCheckerTest` | Detects a negative user balance written behind the service's back; fixed with new entries |
@@ -47,4 +58,4 @@ The service runs in UTC by design.
 
 ## Next
 
-Idempotency keys (Tue 15), entries/transfer listing, holds (Fri 18), risk service integration (Wed 23).
+Entries/transfer listing, holds (Fri 18), risk service integration (Wed 23), auth (January).

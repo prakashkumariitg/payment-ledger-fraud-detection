@@ -1,6 +1,5 @@
 package dev.prakash.ledger.api;
 
-import java.util.Map;
 import java.util.stream.Collectors;
 
 import dev.prakash.ledger.api.Dtos.Problem;
@@ -25,25 +24,9 @@ public class ProblemHandler {
 
     private static final MediaType PROBLEM_JSON = MediaType.parseMediaType("application/problem+json");
 
-    private static final Map<String, String> TITLES = Map.of(
-            "validation_error", "Validation error",
-            "not_found", "Not found",
-            "insufficient_funds", "Insufficient funds",
-            "currency_mismatch", "Currency mismatch",
-            "same_account", "Same account",
-            "account_not_active", "Account not active",
-            "idempotency_request_in_progress", "Request in progress",
-            "idempotency_key_reused", "Idempotency key reused");
-
     @ExceptionHandler(LedgerException.class)
     ResponseEntity<Problem> ledger(LedgerException e) {
-        HttpStatus status = switch (e.code()) {
-            case "validation_error" -> HttpStatus.BAD_REQUEST;
-            case "not_found" -> HttpStatus.NOT_FOUND;
-            case "idempotency_request_in_progress" -> HttpStatus.CONFLICT;
-            default -> HttpStatus.UNPROCESSABLE_CONTENT;   // business rule broken
-        };
-        return problem(status, e.code(), e.getMessage());
+        return problem(Problems.statusFor(e.code()), e.code(), e.getMessage());
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
@@ -72,7 +55,7 @@ public class ProblemHandler {
     }
 
     private static ResponseEntity<Problem> problem(HttpStatus status, String code, String detail) {
-        Problem body = new Problem("https://errors.ledger.local/" + code, TITLES.getOrDefault(code, code),
+        Problem body = new Problem("https://errors.ledger.local/" + code, Problems.of(code, detail).title(),
                 status.value(), code, detail);
         return ResponseEntity.status(status).contentType(PROBLEM_JSON).body(body);
     }

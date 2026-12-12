@@ -1,6 +1,5 @@
 package dev.prakash.ledger.api;
 
-import java.net.URI;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 
@@ -10,6 +9,7 @@ import dev.prakash.ledger.account.AccountType;
 import dev.prakash.ledger.api.Dtos.AccountResponse;
 import dev.prakash.ledger.api.Dtos.BalanceResponse;
 import dev.prakash.ledger.api.Dtos.CreateAccountRequest;
+import dev.prakash.ledger.idempotency.IdempotencyService;
 import dev.prakash.ledger.posting.PostingService;
 
 import jakarta.validation.Valid;
@@ -30,20 +30,24 @@ public class AccountController {
 
     private final AccountService accounts;
     private final PostingService posting;
+    private final IdempotencyService idempotency;
 
-    public AccountController(AccountService accounts, PostingService posting) {
+    public AccountController(AccountService accounts, PostingService posting, IdempotencyService idempotency) {
         this.accounts = accounts;
         this.posting = posting;
+        this.idempotency = idempotency;
     }
 
     @PostMapping
-    public ResponseEntity<AccountResponse> create(
+    public ResponseEntity<String> create(
             @RequestHeader("Idempotency-Key") String idempotencyKey,
             @Valid @RequestBody CreateAccountRequest body) {
         IdempotencyKeys.validate(idempotencyKey);
         // The public API only creates user accounts. System accounts are created by migrations.
-        Account account = accounts.create(body.ownerName(), body.currency(), AccountType.USER, body.metadata());
-        return ResponseEntity.created(URI.create("/v1/accounts/" + account.id())).body(AccountResponse.from(account));
+        return idempotency.execute(IdempotencyKeys.OWNER_UNTIL_AUTH, idempotencyKey, "POST", "/v1/accounts", body, 201,
+                () -> AccountResponse.from(
+                        accounts.create(body.ownerName(), body.currency(), AccountType.USER, body.metadata())))
+                .toResponseEntity();
     }
 
     @GetMapping("/{accountId}")

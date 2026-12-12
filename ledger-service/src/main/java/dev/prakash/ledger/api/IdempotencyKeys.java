@@ -2,11 +2,11 @@ package dev.prakash.ledger.api;
 
 import dev.prakash.ledger.common.LedgerException;
 
-/**
- * Contract: POST requests must send an Idempotency-Key header of 8-255 characters.
- * Today (14 Dec) the key is only validated. Storing and replaying responses arrives on Tue 15 Dec.
- */
+/** Contract: POST requests must send an Idempotency-Key header of 8-255 characters. */
 final class IdempotencyKeys {
+
+    /** Keys are unique per client. Until OAuth arrives (January) every request has this one owner. */
+    static final String OWNER_UNTIL_AUTH = "anonymous";
 
     private IdempotencyKeys() {
     }

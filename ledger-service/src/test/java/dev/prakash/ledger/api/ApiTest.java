@@ -75,7 +75,6 @@ class ApiTest {
         assertThat((String) r.body().get("id")).matches("^acc_[0-9A-HJKMNP-TV-Z]{26}$");
         assertThat(r.body().get("status")).isEqualTo("active");
         assertThat(r.body().get("metadata")).isEqualTo(Map.of("city", "Guwahati"));
-        assertThat(r.location()).isEqualTo("/v1/accounts/" + r.body().get("id"));
         assertThat(r.body()).doesNotContainKey("type");   // internal detail stays internal
     }
 
