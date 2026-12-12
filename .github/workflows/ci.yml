@@ -6,17 +6,31 @@ on:
 jobs:
   risk-service:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      REQUIRE_REDIS: "1"                                    # Redis tests must run in CI, never skip
+      RISK_CONTRACT: ${{ github.workspace }}/platform/contracts/risk-openapi.yaml
     defaults:
       run:
         working-directory: risk-service
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4                           # the API contracts, to check responses against them
+        with:
+          repository: prakashkumariitg/cv-dev-platform
+          path: platform
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: pytest -q
+      - name: Service image builds
+        run: docker build -q -t risk-service:ci .
 
   ledger-service:
     runs-on: ubuntu-latest

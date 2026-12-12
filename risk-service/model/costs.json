@@ -1,0 +1,53 @@
+{
+  "costs_rupees": {
+    "review": 50.0,
+    "hold_friction": 20.0,
+    "wrong_block": 500.0
+  },
+  "cutoffs_chosen_on_validation": {
+    "hold": 0.0035,
+    "block": 0.9266
+  },
+  "test_period": {
+    "approve_everything": {
+      "total_cost_rupees": 2696488,
+      "fraud_lost_rupees": 2696488,
+      "fraud_stopped": "0/354",
+      "holds_per_day": 0.0,
+      "honest_held": 0,
+      "honest_blocked": 0
+    },
+    "rules_hold_when_triggered": {
+      "total_cost_rupees": 251729,
+      "fraud_lost_rupees": 216539,
+      "fraud_stopped": "260/354",
+      "holds_per_day": 64.1,
+      "honest_held": 317,
+      "honest_blocked": 0
+    },
+    "model_hold_at_80pct_precision_cutoff": {
+      "total_cost_rupees": 83523,
+      "fraud_lost_rupees": 62883,
+      "fraud_stopped": "333/354",
+      "holds_per_day": 43.3,
+      "honest_held": 57,
+      "honest_blocked": 0
+    },
+    "model_cost_based_cutoffs": {
+      "total_cost_rupees": 60329,
+      "fraud_lost_rupees": 25779,
+      "fraud_stopped": "344/354",
+      "holds_per_day": 56.8,
+      "honest_held": 375,
+      "honest_blocked": 3
+    },
+    "model_amount_aware_not_in_contract": {
+      "total_cost_rupees": 62005,
+      "fraud_lost_rupees": 45225,
+      "fraud_stopped": "336/354",
+      "holds_per_day": 25.3,
+      "honest_held": 119,
+      "honest_blocked": 6
+    }
+  }
+}

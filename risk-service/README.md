@@ -1,13 +1,86 @@
 # risk-service
 
-Fraud scoring for the payment ledger. Today: features, training and an honest evaluation. Next (22 Dec): the
-FastAPI service, cost-based approve/hold/block cut-offs and live features in Redis.
+Fraud scoring for the payment ledger: a FastAPI service that scores a transfer in about 5 ms with live features
+from Redis, and answers **approve / hold / block** with plain-language reasons. Contract:
+`contracts/risk-openapi.yaml` in `0-dev-platform`.
+
+## Run
+
+```bash
+docker compose up -d              # in 0-dev-platform: Redis
+uvicorn risk_service.app:app --port 8090
+# or: docker build -t risk-service . && docker run -p 8090:8090 -e RISK_REDIS_URL=redis://host.docker.internal:6379/0 risk-service
+```
+
+| Endpoint | Does |
+|---|---|
+| `POST /v1/score` | features from Redis → LightGBM → decision from the cut-offs; reasons for hold/block |
+| `GET /v1/model` | model version, training time, cut-offs |
+| `GET /healthz` | 200 only when the model is loaded and Redis answers; otherwise 503 `degraded` |
+
+A takeover burst scored live (₹15,000 to a new recipient each minute):
+
+| Transfer | Decision | Top reasons |
+|---|---|---|
+| 1st | hold (0.33) | first transfer to this recipient; large amount; first payment seen from this account |
+| 3rd | block (0.93) | 2 transfers in the last 5 minutes; first transfer to this recipient |
+| 6th | block (0.99) | 5 transfers in the last hour; 5 in the last 5 minutes |
+
+## Decisions by cost
+
+Cut-offs aren't picked for a nice precision number but by what each mistake costs (`costs.py`), assumptions
+written down: a review ₹50, an honest user's wait ₹20, an honest user blocked ₹500, a missed fraud its amount.
+The pair minimising total cost on the validation days: **hold ≥ 0.0035, block ≥ 0.93**. The hold cut-off is low
+because the average fraud (₹7,600) costs 100 times a review. On the test days:
+
+| Strategy (9 days) | Total cost | Fraud lost | Fraud stopped | Holds/day | Honest blocked |
+|---|---|---|---|---|---|
+| Approve everything | ₹26,96,488 | ₹26,96,488 | 0/354 | 0 | 0 |
+| Rules → hold | ₹2,51,729 | ₹2,16,539 | 260/354 | 64 | 0 |
+| Model, 80%-precision cut-off | ₹83,523 | ₹62,883 | 333/354 | 43 | 0 |
+| **Model, cost-based cut-offs** | **₹60,329** | ₹25,779 | **344/354** | 57 | 3 |
+| Model, amount-aware per transfer | ₹62,005 | ₹45,225 | 336/354 | 25 | 6 |
+
+Amount-aware decisions (expected cost per transfer) can't be expressed with the contract's fixed cut-offs, and
+here they did *worse*: they trust each score as an exact probability, and the model's very low scores are not
+precise enough, so some large frauds were approved. Next step: calibrate on validation (isotonic) and retry.
+57 holds a day is also a staffing question: the cut-off must respect review capacity.
+
+## Live features
+
+`store.py` keeps each account's history in Redis (sorted sets for 24-hour windows, a list of the last 50 amounts,
+a set of payees, an hour histogram) and computes features with **the same function** as training
+(`features.compute`). A parity test feeds 600 random transfers to both and requires identical features; a
+deliberately broken Redis version fails it. Each request is two pipelined round trips (read, then an atomic write).
+
+- **Retries:** the response is stored per `transfer_id` for 24 h; a repeated call gets the same bytes and is
+  recorded once.
+- **Redis down:** 503 `unavailable`, never a score from empty history (every account would look brand new). The
+  ledger then uses its rules fallback (23 Dec).
+- **Concurrency:** two transfers from one account scored at the same moment may each miss the other in velocity
+  counts by one. Acceptable for a risk estimate; the ledger's balance uses row locks because there it is not.
+
+## Latency
+
+`python scripts/bench.py`: 1,000 sequential requests over HTTP after a warm-up, laptop (Windows, local Redis):
+
+| | p50 | p99 | max |
+|---|---|---|---|
+| Client round trip | 9.0 ms | **11.0 ms** | 33.8 ms |
+| Inside the service | 4.5 ms | 5.5 ms | 9.8 ms |
+
+Inside: Redis read + features 1.1 ms, prediction 0.1 ms, SHAP reasons 1.9 ms (so they're computed only for
+hold/block), Redis write about 1 ms. The ledger's timeout is 50 ms.
+
+Image: `python:3.12-slim` + `libgomp1` (LightGBM's OpenMP runtime), runs as `nobody`. Training libraries
+(pandas, scikit-learn) are an optional extra, which cut the image from 747 MB to 562 MB.
 
 ## Train
 
 ```bash
 pip install -e ".[dev]"
 python -m risk_service.train          # reads ../../0-dev-platform/data-generator/output/transfers.csv
+python -m risk_service.costs          # cost-based cut-offs → model/thresholds.json
 ```
 
 About 20 seconds on a laptop. Writes `model/model.txt` (LightGBM) and `model/metrics.json`. Training is
@@ -53,6 +126,8 @@ transfers in the last 5 minutes, distinct senders to the recipient.
 
 ## Tests
 
-`pytest -q`: time-travel (no future data), each feature's definition, the time split, threshold selection,
-rules, and a guard for a real bug: pandas 3 stores timestamps in microseconds, and converting with `/ 1e9`
+`pytest -q` (Redis tests need `docker compose up -d`; CI runs them with a Redis service and never skips them):
+Redis/training parity, the API (contract shapes checked against the OpenAPI file, 400 problems, retries, 503
+when Redis is down), cost decisions, reasons, time-travel (no future data), each feature's definition, the time
+split, threshold selection, rules, and a guard for a real bug: pandas 3 stores timestamps in microseconds, and converting with `/ 1e9`
 silently shrank 60 days into 1.5 hours, making every time window wrong without an error.

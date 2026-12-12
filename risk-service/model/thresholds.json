@@ -1,0 +1,10 @@
+{
+  "hold": 0.0035,
+  "block": 0.9266,
+  "chosen_on": "validation days 42-50",
+  "costs_rupees": {
+    "review": 50.0,
+    "hold_friction": 20.0,
+    "wrong_block": 500.0
+  }
+}

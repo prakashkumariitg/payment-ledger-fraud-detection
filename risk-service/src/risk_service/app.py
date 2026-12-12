@@ -1,0 +1,145 @@
+"""The risk service (contracts/risk-openapi.yaml):  uvicorn risk_service.app:app --port 8090
+
+POST /v1/score  features from Redis → LightGBM → approve/hold/block with plain-language reasons
+GET  /v1/model  loaded model version and cut-offs
+GET  /healthz   ready only when the model is loaded and Redis answers
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Literal
+
+import lightgbm as lgb
+import numpy as np
+import redis
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
+
+from risk_service import explain
+from risk_service.features import FEATURE_NAMES, Transfer
+from risk_service.store import RedisFeatureState
+
+MODEL_DIR = Path(os.getenv("RISK_MODEL_DIR", Path(__file__).resolve().parents[2] / "model"))
+REDIS_URL = os.getenv("RISK_REDIS_URL", "redis://localhost:6379/0")
+
+TransferId = Annotated[str, Field(pattern=r"^trf_[0-9A-HJKMNP-TV-Z]{26}$")]
+AccountId = Annotated[str, Field(pattern=r"^acc_[0-9A-HJKMNP-TV-Z]{26}$")]
+
+
+class ScoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    transfer_id: TransferId
+    source_account_id: AccountId
+    destination_account_id: AccountId
+    amount: Annotated[StrictInt, Field(ge=1)]        # paise; "100" or 1.5 are rejected
+    currency: Literal["INR"]
+    requested_at: datetime
+
+
+class Model:
+    """The loaded model, its cut-offs and metadata. Loaded once at startup."""
+
+    def __init__(self, directory: Path) -> None:
+        self.booster = lgb.Booster(model_file=str(directory / "model.txt"))
+        thresholds = json.loads((directory / "thresholds.json").read_text(encoding="utf-8"))
+        metrics = json.loads((directory / "metrics.json").read_text(encoding="utf-8"))
+        self.hold, self.block = thresholds["hold"], thresholds["block"]
+        self.version, self.trained_at = metrics["model_version"], metrics["trained_at"]
+
+    def decide(self, score: float) -> str:
+        return "block" if score >= self.block else "hold" if score >= self.hold else "approve"
+
+
+def problem(status: int, code: str, detail: str) -> JSONResponse:
+    title = {"validation_error": "Validation error", "unavailable": "Service unavailable"}[code]
+    return JSONResponse({"type": f"https://errors.risk.local/{code}", "title": title, "status": status,
+                         "code": code, "detail": detail}, status_code=status, media_type="application/problem+json")
+
+
+def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.model = Model(model_dir)
+        client = redis_client or redis.Redis.from_url(REDIS_URL, socket_timeout=0.02, socket_connect_timeout=0.05)
+        app.state.store = RedisFeatureState(client)
+        yield
+
+    app = FastAPI(title="Fraud Risk Scoring API", version="0.1.0", lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(_: Request, e: RequestValidationError) -> JSONResponse:
+        first = e.errors()[0]
+        field = ".".join(str(x) for x in first["loc"] if x != "body")
+        return problem(400, "validation_error", f"{field}: {first['msg']}")
+
+    # Plain (sync) handlers: FastAPI runs them in a thread pool, so blocking Redis calls don't stall the event loop.
+    @app.post("/v1/score")
+    def score(body: ScoreRequest) -> Response:
+        started = time.perf_counter()
+        model: Model = app.state.model
+        store: RedisFeatureState = app.state.store
+        transfer = Transfer(body.transfer_id, body.requested_at.timestamp(), body.source_account_id,
+                            body.destination_account_id, body.amount)
+        try:
+            previous = store.previous_response(body.transfer_id)
+            if previous is not None:                       # a retry: same answer, not recorded twice
+                return Response(previous, media_type="application/json")
+            features = store.features(transfer)
+        except redis.RedisError as e:
+            # Without the history every account looks brand new: a confident wrong score. Say so instead; the
+            # ledger then uses its rules fallback.
+            return problem(503, "unavailable", f"live features unavailable ({type(e).__name__})")
+
+        row = np.array([[features[n] for n in FEATURE_NAMES]], dtype=float)
+        p = float(model.booster.predict(row)[0])
+        decision = model.decide(p)
+        reasons = []
+        if decision != "approve":   # SHAP costs ~2 ms (20x the prediction), so only when reasons are shown
+            contributions = model.booster.predict(row, pred_contrib=True)[0][:-1]   # last column is the bias
+            reasons = explain.reasons(features, list(contributions), FEATURE_NAMES)
+        response = json.dumps({
+            "transfer_id": body.transfer_id,
+            "decision": decision,
+            "score": round(p, 4),
+            "reasons": reasons,
+            "model_version": model.version,
+            "scored_in_ms": round((time.perf_counter() - started) * 1000, 2),
+        }, ensure_ascii=False)                             # "₹" as UTF-8, not \u20b9
+        try:
+            if store.remember_response(body.transfer_id, response):
+                store.update(transfer)                     # only the first scoring of a transfer counts
+            else:
+                response = store.previous_response(body.transfer_id) or response   # lost a race with a retry
+        except redis.RedisError as e:
+            return problem(503, "unavailable", f"live features unavailable ({type(e).__name__})")
+        return Response(response, media_type="application/json")
+
+    @app.get("/v1/model")
+    def model_info() -> dict:
+        m: Model = app.state.model
+        return {"model_version": m.version, "trained_at": m.trained_at,
+                "thresholds": {"hold": m.hold, "block": m.block}}
+
+    @app.get("/healthz")
+    def health() -> JSONResponse:
+        try:
+            redis_ok = bool(app.state.store.r.ping())
+        except redis.RedisError:
+            redis_ok = False
+        loaded = getattr(app.state, "model", None) is not None
+        ready = loaded and redis_ok
+        return JSONResponse({"status": "ok" if ready else "degraded", "model_loaded": loaded,
+                             "redis": "ok" if redis_ok else "down"}, status_code=200 if ready else 503)
+
+    return app
+
+
+app = create_app()

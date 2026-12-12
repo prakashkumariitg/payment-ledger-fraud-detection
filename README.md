@@ -4,7 +4,8 @@ A double-entry payment ledger where every transfer is scored by a fraud model in
 and is **approved, held or blocked**. If the model is slow or down, the ledger falls back to simple rules
 instead of stopping payments.
 
-> Status: **ledger with holds and idempotency; fraud model trained** (21 Dec 2026). The risk service API comes next.
+> Status: **ledger with holds and idempotency; risk service scoring live in ~5 ms** (22 Dec 2026). Connecting
+> the two comes next.
 
 ## Results so far
 
@@ -14,6 +15,8 @@ instead of stopping payments.
 | 50 parallel ₹100 transfers from ₹1,000 | exactly 10 succeed, balance ₹0 (without row locks: 13, balance −₹300) |
 | 100 opposite transfers at once | 0 deadlocks |
 | Fraud model, test period (time split, synthetic data) | PR-AUC 0.94; at a cut-off chosen on validation: 85% precision, 94% recall (rules: 45% / 73%) |
+| Cost of fraud decisions, 9 test days | ₹60k with cost-based cut-offs vs ₹2.5 lakh with rules and ₹27 lakh approving everything |
+| Risk service latency (HTTP, laptop) | p99 11 ms (inside the service 5.5 ms); ledger timeout 50 ms |
 
 Details: [`ledger-service/README.md`](ledger-service/README.md), [`risk-service/README.md`](risk-service/README.md).
 
