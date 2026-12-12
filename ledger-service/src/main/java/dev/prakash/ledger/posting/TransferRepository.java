@@ -5,6 +5,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Optional;
 
 import dev.prakash.ledger.common.JsonColumns;
@@ -69,6 +70,31 @@ public class TransferRepository {
     }
 
     /** Row-locks the transfer until the transaction ends, so post / void / expiry can't overlap. */
+    /**
+     * Newest first, keyset-paged: {@code beforeId} is the last id of the previous page. ULIDs sort by creation time,
+     * so "newest first" is ORDER BY id DESC and the id itself is the cursor. With an account, each half of the
+     * UNION ALL walks its own (account, id DESC) index and stops after {@code limit} rows; a transfer can't appear
+     * in both halves because source and destination always differ.
+     */
+    public List<Transfer> list(String accountId, String status, String beforeId, int limit) {
+        String filters = " AND (CAST(:status AS text) IS NULL OR status = :status)"
+                + " AND (CAST(:before AS text) IS NULL OR id < :before)";
+        String sql = accountId == null
+                ? "SELECT " + COLUMNS + " FROM transfers WHERE true" + filters + " ORDER BY id DESC LIMIT :limit"
+                : """
+                  SELECT * FROM (
+                    (SELECT %1$s FROM transfers WHERE source_account_id = :account%2$s ORDER BY id DESC LIMIT :limit)
+                    UNION ALL
+                    (SELECT %1$s FROM transfers WHERE destination_account_id = :account%2$s ORDER BY id DESC LIMIT :limit)
+                  ) t ORDER BY id DESC LIMIT :limit""".formatted(COLUMNS, filters);
+        return jdbc.sql(sql)
+                .param("account", accountId)
+                .param("status", status)
+                .param("before", beforeId)
+                .param("limit", limit)
+                .query(this::map).list();
+    }
+
     public Optional<Transfer> lockById(String id) {
         return jdbc.sql("SELECT " + COLUMNS + " FROM transfers WHERE id = :id FOR UPDATE")
                 .param("id", id).query(this::map).optional();

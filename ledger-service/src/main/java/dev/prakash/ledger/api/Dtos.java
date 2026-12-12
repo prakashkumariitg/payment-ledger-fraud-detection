@@ -76,6 +76,9 @@ public final class Dtos {
     }
 
     /** RFC 9457 problem details, plus our stable machine-readable {@code code}. */
+    public record TransferListResponse(List<TransferResponse> data, boolean hasMore) {
+    }
+
     public record Problem(String type, String title, int status, String code, String detail) {
     }
 }

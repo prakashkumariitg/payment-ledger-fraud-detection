@@ -113,6 +113,17 @@ public class PostingService {
         return transfers.expireDueHolds();
     }
 
+    /** One page of transfers, newest first. Reads committed data only; takes no locks. */
+    @Transactional(readOnly = true)
+    public TransferPage list(String accountId, String status, String startingAfter, int limit) {
+        List<Transfer> rows = transfers.list(accountId, status, startingAfter, limit + 1);   // one extra row...
+        boolean hasMore = rows.size() > limit;                                                 // ...means "more"
+        return new TransferPage(hasMore ? rows.subList(0, limit) : rows, hasMore);
+    }
+
+    public record TransferPage(List<Transfer> data, boolean hasMore) {
+    }
+
     /**
      * Undoes a posted transfer with a NEW opposite transfer whose entries point at the originals
      * (reverses_entry_id). The original and its entries are never changed. Internal: used by disputes/refunds,

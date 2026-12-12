@@ -2,11 +2,16 @@
 
 Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testcontainers
 
-## What works so far (18 Dec 2026)
+## What works so far (20 Dec 2026)
 
 - **HTTP API** matching `contracts/ledger-openapi.yaml`: `POST /v1/accounts`, `GET /v1/accounts/{id}`,
-  `GET /v1/accounts/{id}/balance`, `POST /v1/transfers`, `GET /v1/transfers/{id}`. snake_case JSON; errors are
+  `GET /v1/accounts/{id}/balance`, `POST /v1/transfers`, `GET /v1/transfers`, `GET /v1/transfers/{id}`. snake_case JSON; errors are
   RFC 9457 `application/problem+json` with stable codes (400 malformed request, 404 not found, 422 business rule).
+- **Transfer listing:** `GET /v1/transfers?account_id=&status=&limit=&starting_after=`, newest first, sent and
+  received. **Keyset paging**: `starting_after` is the last id of the previous page, so a page is
+  `WHERE id < :cursor ORDER BY id DESC` on the `(account, id DESC)` indexes. Fast at any depth, and transfers
+  arriving mid-paging don't shift pages (ULIDs sort by time, so new ones are always "before" page 1). Fetches
+  `limit + 1` rows to set `has_more` without a `COUNT(*)`. Used by the AI agent's `list_transactions` tool.
 - **Double-entry posting:** every transfer writes one DEBIT on the source and one CREDIT on the destination for the
   same amount, inside one database transaction (`PostingService`).
 - **Concurrency-safe:** both accounts are row-locked (`SELECT ... FOR UPDATE`) **in sorted id order** before the
@@ -41,7 +46,7 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
 
 ## Tests
 
-38 tests against a real Postgres (Testcontainers):
+48 tests against a real Postgres (Testcontainers):
 
 | Test | Proves |
 |---|---|
@@ -56,6 +61,7 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
 | `ConcurrencyTest.hundredOppositeTransfersAtOnceDoNotDeadlock` | Sorted lock order: 100 A→B / B→A transfers, 0 deadlocks |
 | `InvariantCheckerTest` | Detects a negative user balance written behind the service's back; fixed with new entries |
 | `ApiTest` (5) | Contract shapes over real HTTP; 400 / 404 / 422 problem responses; decimal amounts and unknown fields rejected |
+| `TransferListApiTest` (10) | Newest first, both directions, status filter; paging visits every transfer exactly once even when a new one arrives midway; bad `limit`/`status`/cursor/account → 400 |
 | `PostingServiceTest` (6) | Balanced posting, derived balances, global sum 0, DB rejects unbalanced postings and edits/deletes |
 
 ## Run
@@ -72,4 +78,4 @@ The service runs in UTC by design.
 
 ## Next
 
-Risk service integration with timeout + circuit breaker + rules fallback (Wed 23), entries/transfer listing, auth (January).
+Risk service integration with timeout + circuit breaker + rules fallback (Wed 23), entries listing, action intents and auth (January).
