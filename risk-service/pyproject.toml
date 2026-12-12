@@ -7,7 +7,7 @@ name = "risk-service"
 version = "0.0.1"
 description = "Real-time fraud risk scoring for the payment ledger (approve / hold / block)"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["lightgbm>=4.5", "numpy>=2", "pandas>=2.2", "scikit-learn>=1.5"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]

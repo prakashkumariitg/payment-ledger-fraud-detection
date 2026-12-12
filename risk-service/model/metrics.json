@@ -1,0 +1,98 @@
+{
+  "model_version": "lgbm-2026-12-12",
+  "trained_at": "2026-12-12T16:33:54+00:00",
+  "data": {
+    "rows_scored": 165659,
+    "fraud_rate": 0.0118,
+    "train": [
+      115882,
+      1374
+    ],
+    "valid": [
+      24815,
+      234
+    ],
+    "test": [
+      24962,
+      354
+    ],
+    "split": "time: days 0-41 / 42-50 / 51-59"
+  },
+  "trees": 136,
+  "test": {
+    "pr_auc": 0.9415,
+    "pr_auc_random_model": 0.0142,
+    "roc_auc": 0.9972,
+    "best_recall_at_precision_80": 0.9463,
+    "best_recall_at_precision_90": 0.8475,
+    "precision_80_cutoff_from_validation": {
+      "threshold": 0.1182,
+      "flagged": 390,
+      "precision": 0.8538,
+      "recall": 0.9407
+    },
+    "precision_90_cutoff_from_validation": {
+      "threshold": 0.5273,
+      "flagged": 317,
+      "precision": 0.9117,
+      "recall": 0.8164
+    },
+    "per_scenario_recall_at_precision_80_cutoff": {
+      "mule_inbound": {
+        "fraud_in_test": 128,
+        "recall": 0.9766
+      },
+      "new_payee_large": {
+        "fraud_in_test": 85,
+        "recall": 0.9647
+      },
+      "odd_hour": {
+        "fraud_in_test": 35,
+        "recall": 0.9714
+      },
+      "takeover_burst": {
+        "fraud_in_test": 106,
+        "recall": 0.8679
+      }
+    },
+    "brier": 0.00254,
+    "mean_score_vs_fraud_rate": [
+      0.0129,
+      0.0142
+    ]
+  },
+  "rules_baseline_test": {
+    "flagged": 577,
+    "precision": 0.4506,
+    "recall": 0.7345
+  },
+  "leakage_check_random_split_pr_auc": 0.9343,
+  "class_weighted_variant_test": {
+    "pr_auc": 0.9427,
+    "brier": 0.00328,
+    "mean_score_vs_fraud_rate": [
+      0.0173,
+      0.0142
+    ]
+  },
+  "feature_importance_gain": {
+    "is_new_payee": 43024.6,
+    "amount_vs_src_median": 30612.2,
+    "src_count_1h": 13568.6,
+    "hour": 7798.2,
+    "src_count_5m": 7493.5,
+    "dst_distinct_senders_24h": 4458.7,
+    "log_amount": 3126.5,
+    "src_history_count": 2007.2,
+    "src_hour_share": 1569.5,
+    "src_amount_24h": 1136.7,
+    "src_amount_1h": 833.8,
+    "dst_count_24h": 764.4,
+    "src_distinct_payees_24h": 318.9,
+    "src_count_24h": 218.5
+  },
+  "timing": {
+    "feature_replay_s": 11.6,
+    "predict_one_row_ms": 0.561
+  }
+}
