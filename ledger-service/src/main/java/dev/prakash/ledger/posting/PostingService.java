@@ -1,6 +1,7 @@
 package dev.prakash.ledger.posting;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -57,12 +58,15 @@ public class PostingService {
     /** Creates a transfer: asks the fraud check first, then posts, holds or blocks it. */
     public PostedTransfer post(PostTransferCommand cmd) {
         validate(cmd);
-        RiskDecision decision = risk.decide(new RiskRequest(cmd.sourceAccountId(), cmd.destinationAccountId(),
-                cmd.amount(), cmd.currency()));
-        return tx.execute(status -> record(cmd, decision));
+        // The id exists before the fraud check: the risk service keys its answer (and its retry handling) on it.
+        String transferId = Ids.newTransferId();
+        // No locks held during this call: it may take up to the 50 ms timeout.
+        RiskDecision decision = risk.decide(new RiskRequest(transferId, cmd.sourceAccountId(),
+                cmd.destinationAccountId(), cmd.amount(), cmd.currency(), Instant.now()));
+        return tx.execute(status -> record(transferId, cmd, decision));
     }
 
-    private PostedTransfer record(PostTransferCommand cmd, RiskDecision decision) {
+    private PostedTransfer record(String transferId, PostTransferCommand cmd, RiskDecision decision) {
         lockInOrder(cmd.sourceAccountId(), cmd.destinationAccountId());
         Account source = requireActive(cmd.sourceAccountId());
         Account destination = requireActive(cmd.destinationAccountId());
@@ -70,7 +74,6 @@ public class PostingService {
             throw new LedgerException("currency_mismatch", "both accounts must hold " + cmd.currency());
         }
 
-        String transferId = Ids.newTransferId();
         if (decision.isBlock()) {   // recorded for the audit trail; no money moves, so no funds check
             transfers.insert(newTransfer(transferId, cmd, "blocked", decision));
             return new PostedTransfer(transfers.findById(transferId).orElseThrow(), List.of());

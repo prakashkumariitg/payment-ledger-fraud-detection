@@ -40,13 +40,21 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
 - **Blocked** transfers are recorded with the fraud decision and reasons but move nothing.
 - **Reversals** (internal, for disputes/refunds): a new opposite transfer whose entries reference the originals
   (`reverses_entry_id`); the original is untouched; at most once (unique index); needs funds.
-- **Risk seam:** `RiskDecider` decides approve / hold / block **before any lock is taken**. Placeholder approves
-  everything; the real risk service plugs in on 23 Dec.
-- Not yet: auth (the idempotency owner is a placeholder until then), the real risk service (23 Dec).
+- **Fraud check:** `RiskDecider` decides approve / hold / block **before any lock is taken** (the call can take
+  up to the timeout; locks must not wait on the network). `ResilientRiskDecider` calls the risk service
+  (`RISK_URL`, default `http://localhost:8090`) with a 20 ms connect / 50 ms total timeout and no retries,
+  through a hand-written circuit breaker (opens after 5 failures in a row, one trial call after 5 s). Any failure
+  (timeout, unreachable, 5xx, garbage, breaker open) falls back to `RulesRiskDecider`: velocity (3+ in 5 min),
+  ≥ ₹20,000 to a new payee, ≥ ₹2,00,000. Rules only hold, never block. A 400 from the risk service means OUR
+  request was wrong: it falls back too but doesn't count against the breaker. Every fallback is logged (WARN,
+  with the reason) and counted: `/actuator/metrics/ledger.risk.fallback?tag=reason:timeout`. The transfer stores
+  who decided (`risk.source` = `model` or `rules_fallback`). Deposits from system accounts skip the model.
+  ADR: [`0007`](../docs/decisions/0007-risk-call-timeout-breaker-fallback.md).
+- Not yet: auth (the idempotency owner is a placeholder until then).
 
 ## Tests
 
-48 tests against a real Postgres (Testcontainers):
+64 tests against a real Postgres (Testcontainers):
 
 | Test | Proves |
 |---|---|
@@ -62,6 +70,8 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
 | `InvariantCheckerTest` | Detects a negative user balance written behind the service's back; fixed with new entries |
 | `ApiTest` (5) | Contract shapes over real HTTP; 400 / 404 / 422 problem responses; decimal amounts and unknown fields rejected |
 | `TransferListApiTest` (10) | Newest first, both directions, status filter; paging visits every transfer exactly once even when a new one arrives midway; bad `limit`/`status`/cursor/account → 400 |
+| `ResilientRiskDeciderTest` (10) | Fault injection with a fake risk service: slow (200 ms) / 500 / 503 / garbage / 400 / down → payment still completes via rules in < 1 s; model hold stored with reasons; request matches the contract; breaker opens then one trial closes it; 400s never open it; rules hold a burst |
+| `CircuitBreakerTest` (6) | State machine on a hand-moved clock; "in a row" not "in total"; failed trial reopens; a 400 trial can't leave it stuck; 50 threads at cool-down end get exactly 1 trial |
 | `PostingServiceTest` (6) | Balanced posting, derived balances, global sum 0, DB rejects unbalanced postings and edits/deletes |
 
 ## Run
@@ -72,10 +82,11 @@ Requires Java 21 and Docker (for tests and the local database in `../../0-dev-pl
 ./mvnw verify                       # build + all tests (starts Postgres in Docker automatically)
 java -jar target/ledger-service-0.0.1-SNAPSHOT.jar   # needs: docker compose up -d in 0-dev-platform
 curl http://localhost:8080/actuator/health
+python ../scripts/pay.py demo 5     # a few payments; prints status and who decided (model / rules_fallback)
 ```
 
 The service runs in UTC by design.
 
 ## Next
 
-Risk service integration with timeout + circuit breaker + rules fallback (Wed 23), entries listing, action intents and auth (January).
+k6 load test (29 Dec), entries listing, auth (January). Later: a calibrated, amount-aware risk decision.
