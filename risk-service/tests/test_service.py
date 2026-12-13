@@ -8,6 +8,7 @@ import json
 import math
 import os
 import random
+import time
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,7 @@ from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
 from risk_service import costs, explain
-from risk_service.app import create_app
+from risk_service.app import create_app, redis_from_url
 from risk_service.features import FeatureState, Transfer
 from risk_service.store import RedisFeatureState
 
@@ -142,11 +143,15 @@ def test_model_info_reports_the_cost_based_cutoffs(client):
     assert client.get("/healthz").json() == {"status": "ok", "model_loaded": True, "redis": "ok"}
 
 
-def test_redis_down_means_503_not_a_score_from_empty_history():
-    dead = redis.Redis(host="127.0.0.1", port=1, socket_connect_timeout=0.05, socket_timeout=0.05)
+def test_redis_down_means_a_fast_503_not_a_score_from_empty_history():
+    dead = redis_from_url("redis://127.0.0.1:1/0")        # the app's own client settings
     with TestClient(create_app(MODEL_DIR, redis_client=dead)) as c:
+        started = time.perf_counter()
         response = c.post("/v1/score", json=body(1))
         assert response.status_code == 503 and response.json()["code"] == "unavailable"
+        # Guard: a client with retries (e.g. Redis(host=, port=) defaults) would take ~5 s here; the ledger gives
+        # up after 50 ms anyway, and threads stuck here would pile up. Answer at once.
+        assert time.perf_counter() - started < 0.5
         health = c.get("/healthz")
         assert health.status_code == 503 and health.json()["redis"] == "down"
 

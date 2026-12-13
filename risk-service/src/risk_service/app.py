@@ -22,6 +22,8 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from risk_service import explain
 from risk_service.features import FEATURE_NAMES, Transfer
@@ -64,11 +66,18 @@ def problem(status: int, code: str, detail: str) -> JSONResponse:
                          "code": code, "detail": detail}, status_code=status, media_type="application/problem+json")
 
 
+def redis_from_url(url: str) -> redis.Redis:
+    """Fail fast so a Redis outage is a 503 at once. Retries are off EXPLICITLY: redis-py's default differs by
+    constructor (Redis(host=, port=) retried with backoff, ~5 s per call measured; from_url didn't), and a
+    refactor or upgrade must not silently hold every request for seconds."""
+    return redis.Redis.from_url(url, socket_timeout=0.02, socket_connect_timeout=0.05, retry=Retry(NoBackoff(), 0))
+
+
 def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.model = Model(model_dir)
-        client = redis_client or redis.Redis.from_url(REDIS_URL, socket_timeout=0.02, socket_connect_timeout=0.05)
+        client = redis_client or redis_from_url(REDIS_URL)
         app.state.store = RedisFeatureState(client)
         yield
 
