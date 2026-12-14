@@ -113,6 +113,22 @@ class TracingTest {
         riskService.stop(0);
     }
 
+    /**
+     * Spring ends the server span AFTER the response is written, so the client can see the 201 before the span is
+     * finished. One flush right away passed on a laptop and failed in CI: wait for the span, with a deadline.
+     */
+    private List<SpanData> waitForServerSpan() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+            tracerProvider.forceFlush().join(5, TimeUnit.SECONDS);
+            List<SpanData> finished = spans.getFinishedSpanItems();
+            if (finished.stream().anyMatch(s -> s.getKind() == SpanKind.SERVER) || System.nanoTime() > deadline) {
+                return finished;
+            }
+            Thread.sleep(20);
+        }
+    }
+
     @Test
     void aPaymentsTraceRunsFromTheCallerThroughTheLedgerToTheRiskService() throws Exception {
         Account asha = accounts.create("Asha Verma", "INR", AccountType.USER);
@@ -138,8 +154,7 @@ class TracingTest {
         String[] sent = receivedTraceparent.get().split("-");
         assertThat(sent[1]).isEqualTo(CALLER_TRACE);
 
-        tracerProvider.forceFlush().join(5, TimeUnit.SECONDS);
-        List<SpanData> finished = spans.getFinishedSpanItems();
+        List<SpanData> finished = waitForServerSpan();
         assertThat(finished).allSatisfy(s -> assertThat(s.getTraceId()).isEqualTo(CALLER_TRACE));
 
         // incoming: the ledger's server span is a child of the caller's span
