@@ -18,6 +18,7 @@ instead of stopping payments.
 | Cost of fraud decisions, 9 test days | ₹60k with cost-based cut-offs vs ₹2.5 lakh with rules and ₹27 lakh approving everything |
 | Risk service latency (HTTP, laptop) | p99 11 ms (inside the service 5.5 ms); ledger timeout 50 ms |
 | Risk service killed mid-traffic | every payment still completes (~30 ms, decided by rules); breaker opens after 5 failures, closes by itself when the service is back |
+| One payment, traced (Jaeger) | one trace across Java and Python: ledger 39 ms total, risk call 11.5 ms, of which the risk service 7.6 ms (features 2.2, predict 0.4, record 3.2); the first call after startup took 38 of the 50 ms budget |
 
 Details: [`ledger-service/README.md`](ledger-service/README.md), [`risk-service/README.md`](risk-service/README.md).
 

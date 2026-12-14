@@ -50,6 +50,13 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
   with the reason) and counted: `/actuator/metrics/ledger.risk.fallback?tag=reason:timeout`. The transfer stores
   who decided (`risk.source` = `model` or `rules_fallback`). Deposits from system accounts skip the model.
   ADR: [`0007`](../docs/decisions/0007-risk-call-timeout-breaker-fallback.md).
+- **Tracing:** Micrometer Tracing + OpenTelemetry. Server span per request (reads the caller's `traceparent`),
+  `risk.decide` (source, decision, fallback reason) and a client span for the risk call. Java's `HttpClient`
+  isn't instrumented, so `traceparent` is injected by hand through Micrometer's `Propagator`. Trace ids appear in
+  log lines (`[traceId-spanId]`), so a fallback WARN leads straight to its trace. Export with
+  `TRACING_EXPORT=true` (Jaeger in `../../0-dev-platform`); sampling 100% (Spring's default is 10%).
+  `TracingTest` sends a payment with a known `traceparent` and checks both directions (mutation-checked).
+  ADR: [`0008`](../docs/decisions/0008-distributed-tracing.md).
 - Not yet: auth (the idempotency owner is a placeholder until then).
 
 ## Tests

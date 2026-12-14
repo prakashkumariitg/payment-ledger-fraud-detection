@@ -196,3 +196,20 @@ def test_reasons_use_the_strongest_pushes_and_real_values():
     assert [x["code"] for x in out] == ["velocity_5m_high", "new_payee", "risky_hour"]     # 0.1 is too small
     assert out[0]["detail"] == "6 transfers from this account in the last 5 minutes."
     assert explain._inr(1_234_567_89) == "₹12,34,567.89"
+
+
+def test_score_joins_the_callers_trace(client, spans):
+    """The ledger sends traceparent; our server span and every step inside it must be in the ledger's trace,
+    with the ledger's span as parent. Otherwise a payment's trace stops at the ledger."""
+    trace_id, ledger_span = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+    response = client.post("/v1/score", json=body(77, amount=900_000_00),
+                           headers={"traceparent": f"00-{trace_id}-{ledger_span}-01"})
+    assert response.status_code == 200
+    finished = spans.get_finished_spans()
+    assert {format(s.context.trace_id, "032x") for s in finished} == {trace_id}
+    server = next(s for s in finished if s.name == "POST /v1/score")
+    assert format(server.parent.span_id, "016x") == ledger_span
+    names = {s.name for s in finished}
+    assert {"risk.features", "risk.predict", "risk.record"} <= names
+    assert server.attributes["risk.decision"] == response.json()["decision"]
+    assert not any("acc_" in str(v) for s in finished for v in s.attributes.values())   # no account ids

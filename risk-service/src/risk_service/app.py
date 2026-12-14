@@ -21,6 +21,8 @@ import redis
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from opentelemetry import trace
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from redis.backoff import NoBackoff
 from redis.retry import Retry
@@ -28,6 +30,7 @@ from redis.retry import Retry
 from risk_service import explain
 from risk_service.features import FEATURE_NAMES, Transfer
 from risk_service.store import RedisFeatureState
+from risk_service.telemetry import TRACER, setup_tracing
 
 MODEL_DIR = Path(os.getenv("RISK_MODEL_DIR", Path(__file__).resolve().parents[2] / "model"))
 REDIS_URL = os.getenv("RISK_REDIS_URL", "redis://localhost:6379/0")
@@ -82,6 +85,8 @@ def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = N
         yield
 
     app = FastAPI(title="Fraud Risk Scoring API", version="0.1.0", lifespan=lifespan)
+    # server spans + reading the caller's traceparent; health checks would only be noise
+    FastAPIInstrumentor.instrument_app(app, excluded_urls="healthz", exclude_spans=["receive", "send"])
 
     @app.exception_handler(RequestValidationError)
     async def invalid(_: Request, e: RequestValidationError) -> JSONResponse:
@@ -97,23 +102,34 @@ def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = N
         store: RedisFeatureState = app.state.store
         transfer = Transfer(body.transfer_id, body.requested_at.timestamp(), body.source_account_id,
                             body.destination_account_id, body.amount)
+        server_span = trace.get_current_span()             # the HTTP server span, child of the ledger's
         try:
-            previous = store.previous_response(body.transfer_id)
+            with TRACER.start_as_current_span("risk.features"):        # one Redis read pipeline
+                previous = store.previous_response(body.transfer_id)
+                if previous is None:
+                    features = store.features(transfer)
             if previous is not None:                       # a retry: same answer, not recorded twice
+                server_span.set_attribute("risk.replayed", True)
                 return Response(previous, media_type="application/json")
-            features = store.features(transfer)
         except redis.RedisError as e:
+            server_span.set_attribute("error.type", "redis_unavailable")
             # Without the history every account looks brand new: a confident wrong score. Say so instead; the
             # ledger then uses its rules fallback.
             return problem(503, "unavailable", f"live features unavailable ({type(e).__name__})")
 
         row = np.array([[features[n] for n in FEATURE_NAMES]], dtype=float)
-        p = float(model.booster.predict(row)[0])
-        decision = model.decide(p)
+        with TRACER.start_as_current_span("risk.predict"):
+            p = float(model.booster.predict(row)[0])
+            decision = model.decide(p)
         reasons = []
         if decision != "approve":   # SHAP costs ~2 ms (20x the prediction), so only when reasons are shown
-            contributions = model.booster.predict(row, pred_contrib=True)[0][:-1]   # last column is the bias
-            reasons = explain.reasons(features, list(contributions), FEATURE_NAMES)
+            with TRACER.start_as_current_span("risk.explain"):
+                contributions = model.booster.predict(row, pred_contrib=True)[0][:-1]   # last column: bias
+                reasons = explain.reasons(features, list(contributions), FEATURE_NAMES)
+        # decision facts only: no account ids or amounts on spans
+        server_span.set_attribute("risk.decision", decision)
+        server_span.set_attribute("risk.score", round(p, 4))
+        server_span.set_attribute("risk.model_version", model.version)
         response = json.dumps({
             "transfer_id": body.transfer_id,
             "decision": decision,
@@ -123,10 +139,11 @@ def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = N
             "scored_in_ms": round((time.perf_counter() - started) * 1000, 2),
         }, ensure_ascii=False)                             # "₹" as UTF-8, not \u20b9
         try:
-            if store.remember_response(body.transfer_id, response):
-                store.update(transfer)                     # only the first scoring of a transfer counts
-            else:
-                response = store.previous_response(body.transfer_id) or response   # lost a race with a retry
+            with TRACER.start_as_current_span("risk.record"):
+                if store.remember_response(body.transfer_id, response):
+                    store.update(transfer)                 # only the first scoring of a transfer counts
+                else:
+                    response = store.previous_response(body.transfer_id) or response   # lost a race
         except redis.RedisError as e:
             return problem(503, "unavailable", f"live features unavailable ({type(e).__name__})")
         return Response(response, media_type="application/json")
@@ -151,4 +168,5 @@ def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = N
     return app
 
 
+setup_tracing("risk-service")      # only exports when TRACING_EXPORT=true
 app = create_app()

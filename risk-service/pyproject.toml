@@ -8,7 +8,9 @@ version = "0.0.1"
 description = "Real-time fraud risk scoring for the payment ledger (approve / hold / block)"
 requires-python = ">=3.11"
 # Serving only. Training libraries are in the "train" extra, so the service image doesn't carry them.
-dependencies = ["lightgbm>=4.5", "numpy>=2", "fastapi>=0.115", "uvicorn[standard]>=0.30", "redis>=5"]
+dependencies = ["lightgbm>=4.5", "numpy>=2", "fastapi>=0.115", "uvicorn[standard]>=0.30", "redis>=5",
+                "opentelemetry-sdk>=1.30", "opentelemetry-exporter-otlp-proto-http>=1.30",
+                "opentelemetry-instrumentation-fastapi>=0.51b0"]
 
 [project.optional-dependencies]
 train = ["pandas>=2.2", "scikit-learn>=1.5"]

@@ -15,12 +15,21 @@ public class ScriptedRiskDecider implements RiskDecider {
         next.set(decision);
     }
 
+    private volatile RiskDecider delegate;
+
+    /** Route decisions to a real decider (e.g. one pointed at a fake risk service) until reset(). */
+    public void delegateTo(RiskDecider decider) {
+        delegate = decider;
+    }
+
     public void reset() {
         next.set(RiskDecision.approve("rules_fallback"));
+        delegate = null;
     }
 
     @Override
     public RiskDecision decide(RiskRequest request) {
-        return next.get();
+        RiskDecider d = delegate;
+        return d != null ? d.decide(request) : next.get();
     }
 }

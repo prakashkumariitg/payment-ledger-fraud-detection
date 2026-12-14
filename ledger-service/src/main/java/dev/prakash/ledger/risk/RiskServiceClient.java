@@ -59,6 +59,11 @@ public class RiskServiceClient {
     }
 
     public RiskDecision score(RiskRequest r) {
+        return score(r, Map.of());
+    }
+
+    /** @param headers extra request headers, e.g. W3C traceparent so the risk service joins our trace */
+    public RiskDecision score(RiskRequest r, Map<String, String> headers) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("transfer_id", r.transferId());
         body.put("source_account_id", r.sourceAccountId());
@@ -66,11 +71,12 @@ public class RiskServiceClient {
         body.put("amount", r.amount());
         body.put("currency", r.currency());
         body.put("requested_at", r.requestedAt().toString());
-        HttpRequest request = HttpRequest.newBuilder(scoreUri)
+        HttpRequest.Builder builder = HttpRequest.newBuilder(scoreUri)
                 .timeout(timeout)                            // the whole exchange, after connecting
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)))
-                .build();
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
+        headers.forEach(builder::header);
+        HttpRequest request = builder.build();
 
         HttpResponse<String> response;
         try {
