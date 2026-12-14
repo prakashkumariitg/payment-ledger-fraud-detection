@@ -24,9 +24,10 @@ the risk call. Separate logs can't show where one payment's time went, or link a
 
 ## Consequences
 
-- Seen: a warm payment spends 11.5 ms on the risk call (7.6 ms inside the service); the FIRST call after startup
-  spent 38 ms, most of it connection setup: close to the 50 ms timeout. The warm-up should open a connection on
-  the scoring path too (follow-up).
+- Seen: a warm payment spends 11.5 ms on the risk call (7.6 ms inside the service). The FIRST payment after
+  startup spent 37.8 ms on it, close to the 50 ms timeout, even with the warm-up call: 15.1 ms inside the risk
+  service (its first scoring request), ~23 ms not yet explained (JDK client, JIT, first-request setup?).
+  Follow-up: measure, then decide whether the warm-up should score a dummy request.
 - Log lines carry `[traceId-spanId]`: a fallback WARN leads straight to the trace with the failed client span.
 - The seed script's transfers now meet the real model, which holds brand-new demo accounts; the seed releases
   holds through the normal review endpoint and says so.
