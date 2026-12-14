@@ -51,11 +51,16 @@ precise enough, so some large frauds were approved. Next step: calibrate on vali
 `store.py` keeps each account's history in Redis (sorted sets for 24-hour windows, a list of the last 50 amounts,
 a set of payees, an hour histogram) and computes features with **the same function** as training
 (`features.compute`). A parity test feeds 600 random transfers to both and requires identical features; a
-deliberately broken Redis version fails it. Each request is two pipelined round trips (read, then an atomic write).
+deliberately broken Redis version fails it. Each request is one pipelined read on the request path; recording the
+transfer (an atomic write) runs **after the response is sent**, on its own connection with a longer timeout.
 
 - **Retries:** the response is stored per `transfer_id` for 24 h; a repeated call gets the same bytes and is
-  recorded once.
-- **Redis down:** 503 `unavailable`, never a score from empty history (every account would look brand new). The
+  recorded once. (A retry within the few ms before the first answer is stored is scored again; still recorded once.)
+- **Slow writes don't cost the decision** (Gate D2 finding): with Redis's append-only file, the first write after a
+  second of idle took ~28 ms on Docker Desktop (reads ~2 ms); recording inline with a 20 ms timeout turned every first
+  score after a quiet spell into a 503. A failed recording is now logged and marked on the span; the decision stands.
+  ADR [`0009`](../docs/decisions/0009-record-scores-off-the-request-path.md).
+- **Redis down (reads fail):** 503 `unavailable`, never a score from empty history (every account would look brand new). The
   ledger then uses its rules fallback (23 Dec).
 - **Concurrency:** two transfers from one account scored at the same moment may each miss the other in velocity
   counts by one. Acceptable for a risk estimate; the ledger's balance uses row locks because there it is not.

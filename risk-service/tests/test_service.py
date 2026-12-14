@@ -156,6 +156,18 @@ def test_redis_down_means_a_fast_503_not_a_score_from_empty_history():
         assert health.status_code == 503 and health.json()["redis"] == "down"
 
 
+def test_a_failed_write_never_costs_the_decision(r):
+    """Gate D2 finding: Redis WRITES can be slow (append-only file; ~28 ms for the first write after idle on
+    Docker Desktop) while reads are fast. Recording runs after the response, so a write that fails or times out
+    must not turn a computed decision into a 503 (the ledger would then use its rules instead of the model)."""
+    dead_writes = redis_from_url("redis://127.0.0.1:1/0")
+    with TestClient(create_app(MODEL_DIR, redis_client=r, write_client=dead_writes)) as c:
+        response = c.post("/v1/score", json=body(1))
+    assert response.status_code == 200
+    assert response.json()["decision"] in {"approve", "hold", "block"}
+    assert r.get(f"rf:hist:{aid(1)}") is None               # not recorded, and that's all that was lost
+
+
 @pytest.mark.skipif(not CONTRACT.exists() and os.getenv("REQUIRE_REDIS") != "1",
                     reason="contract repo not checked out next to this one")
 def test_responses_match_the_contract(client):

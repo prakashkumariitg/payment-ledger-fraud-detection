@@ -8,6 +8,7 @@ GET  /healthz   ready only when the model is loaded and Redis answers
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from contextlib import asynccontextmanager
@@ -18,7 +19,7 @@ from typing import Annotated, Literal
 import lightgbm as lgb
 import numpy as np
 import redis
-from fastapi import FastAPI, Request
+from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from opentelemetry import trace
@@ -69,19 +70,34 @@ def problem(status: int, code: str, detail: str) -> JSONResponse:
                          "code": code, "detail": detail}, status_code=status, media_type="application/problem+json")
 
 
-def redis_from_url(url: str) -> redis.Redis:
+log = logging.getLogger("risk_service")
+
+
+def redis_from_url(url: str, timeout_s: float = 0.02) -> redis.Redis:
     """Fail fast so a Redis outage is a 503 at once. Retries are off EXPLICITLY: redis-py's default differs by
     constructor (Redis(host=, port=) retried with backoff, ~5 s per call measured; from_url didn't), and a
     refactor or upgrade must not silently hold every request for seconds."""
-    return redis.Redis.from_url(url, socket_timeout=0.02, socket_connect_timeout=0.05, retry=Retry(NoBackoff(), 0))
+    return redis.Redis.from_url(url, socket_timeout=timeout_s, socket_connect_timeout=0.05,
+                                retry=Retry(NoBackoff(), 0))
 
 
-def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = None) -> FastAPI:
+# Reads are on the request path: a tight timeout. Recording runs after the response is sent, so it can wait
+# longer: with Redis's append-only file on, the first WRITE after a second of idle took ~28 ms on Docker Desktop
+# (reads ~2 ms), which made every first score after a quiet spell a 503 (Gate D2 finding, 14 Dec).
+WRITE_TIMEOUT_S = 0.5
+
+
+def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = None,
+               write_client: redis.Redis | None = None) -> FastAPI:
+    """redis_client serves the reads on the request path; write_client (default: the same client when one is given,
+    else its own connection with a longer timeout) records scored transfers in the background."""
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.model = Model(model_dir)
-        client = redis_client or redis_from_url(REDIS_URL)
-        app.state.store = RedisFeatureState(client)
+        reads = redis_client or redis_from_url(REDIS_URL)
+        writes = write_client or redis_client or redis_from_url(REDIS_URL, WRITE_TIMEOUT_S)
+        app.state.store = RedisFeatureState(reads)
+        app.state.recorder = RedisFeatureState(writes)
         yield
 
     app = FastAPI(title="Fraud Risk Scoring API", version="0.1.0", lifespan=lifespan)
@@ -96,7 +112,7 @@ def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = N
 
     # Plain (sync) handlers: FastAPI runs them in a thread pool, so blocking Redis calls don't stall the event loop.
     @app.post("/v1/score")
-    def score(body: ScoreRequest) -> Response:
+    def score(body: ScoreRequest, background: BackgroundTasks) -> Response:
         started = time.perf_counter()
         model: Model = app.state.model
         store: RedisFeatureState = app.state.store
@@ -138,15 +154,22 @@ def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = N
             "model_version": model.version,
             "scored_in_ms": round((time.perf_counter() - started) * 1000, 2),
         }, ensure_ascii=False)                             # "₹" as UTF-8, not \u20b9
-        try:
-            with TRACER.start_as_current_span("risk.record"):
-                if store.remember_response(body.transfer_id, response):
-                    store.update(transfer)                 # only the first scoring of a transfer counts
-                else:
-                    response = store.previous_response(body.transfer_id) or response   # lost a race
-        except redis.RedisError as e:
-            return problem(503, "unavailable", f"live features unavailable ({type(e).__name__})")
+        # Recording (the answer for replays + this transfer into the history) doesn't change THIS answer, so it runs
+        # after the response is sent. Cost: a retry arriving within those few ms is scored again; SET NX still
+        # keeps one stored answer and one history entry (the ledger doesn't retry).
+        background.add_task(record, app.state.recorder, transfer, response)
         return Response(response, media_type="application/json")
+
+    def record(recorder: RedisFeatureState, transfer: Transfer, response: str) -> None:
+        with TRACER.start_as_current_span("risk.record") as span:
+            try:
+                if recorder.remember_response(transfer.transfer_id, response):
+                    recorder.update(transfer)              # only the first scoring of a transfer counts
+            except redis.RedisError as e:
+                # The decision already went out and stands; only the history misses this transfer.
+                span.set_attribute("error.type", "redis_unavailable")
+                log.warning("risk: could not record %s (%s); its decision stands", transfer.transfer_id,
+                            type(e).__name__)
 
     @app.get("/v1/model")
     def model_info() -> dict:
