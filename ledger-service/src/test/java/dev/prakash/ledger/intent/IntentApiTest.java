@@ -235,6 +235,42 @@ class IntentApiTest {
                 .single()).isEqualTo(1);
     }
 
+    /** The unique index can't help here (cancel creates no dispute): only the row lock keeps state and effects in step. */
+    @Test
+    void confirmRacingCancelEndsConsistent() throws Exception {
+        for (int round = 0; round < 10; round++) {
+            String trf = heldPayment()[2];
+            String id = (String) intent(AGENT, trf).get("id");
+            CountDownLatch go = new CountDownLatch(1);
+            var confirm = CompletableFuture.supplyAsync(() -> race(go, "/confirm", HUMAN, id));
+            var cancel = CompletableFuture.supplyAsync(() -> race(go, "/cancel", AGENT, id));
+            go.countDown();
+            List<Integer> statuses = java.util.stream.Stream.of(confirm.join(), cancel.join()).sorted().toList();
+            assertThat(statuses).containsExactly(200, 422);                    // exactly one wins
+            String status = (String) send("GET", "/v1/action-intents/" + id, null, AGENT, null).get("status");
+            long disputes = jdbc.sql("SELECT count(*) FROM disputes WHERE intent_id = ?").param(id)
+                    .query(Long.class).single();
+            String transfer = (String) send("GET", "/v1/transfers/" + trf, null, null, null).get("status");
+            if ("executed".equals(status)) {
+                assertThat(disputes).isEqualTo(1);
+                assertThat(transfer).isEqualTo("voided");
+            } else {
+                assertThat(status).isEqualTo("cancelled");
+                assertThat(disputes).isZero();
+                assertThat(transfer).isEqualTo("held");
+            }
+        }
+    }
+
+    private int race(CountDownLatch go, String action, String token, String id) {
+        try {
+            go.await();
+            return send("POST", "/v1/action-intents/" + id + action, null, token, key()).status();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     @Test
     void anExpiredIntentCannotBeConfirmed() throws Exception {
         String trf = heldPayment()[2];

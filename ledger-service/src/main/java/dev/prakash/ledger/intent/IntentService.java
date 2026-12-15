@@ -127,17 +127,27 @@ public class IntentService {
         if (p.ownerId().equals(t.sourceOwner())) {
             posting.voidIfStillHeld(t.id());
         }
-        jdbc.sql("""
+        int changed = jdbc.sql("""
                 UPDATE action_intents SET status = 'executed', dispute_id = :dispute, resolved_at = now()
-                WHERE id = :id""").param("dispute", disputeId).param("id", id).update();
+                WHERE id = :id AND status = 'awaiting_confirmation'""")
+                .param("dispute", disputeId).param("id", id).update();
+        if (changed != 1) {      // can't happen under the row lock; if it ever does, roll everything back
+            throw new LedgerException("intent_not_awaiting_confirmation", "intent " + id + " is no longer awaiting");
+        }
         return get(p, id);
     }
 
     @Transactional
     public Intent cancel(Principal p, String id) {
         lockAwaiting(p, id);
-        jdbc.sql("UPDATE action_intents SET status = 'cancelled', resolved_at = now() WHERE id = :id")
+        // Conditional as well as locked: the state check and the change can never drift apart.
+        int changed = jdbc.sql("""
+                UPDATE action_intents SET status = 'cancelled', resolved_at = now()
+                WHERE id = :id AND status = 'awaiting_confirmation' AND expires_at > now()""")
                 .param("id", id).update();
+        if (changed != 1) {
+            throw new LedgerException("intent_not_awaiting_confirmation", "intent " + id + " is no longer awaiting");
+        }
         return get(p, id);
     }
 
