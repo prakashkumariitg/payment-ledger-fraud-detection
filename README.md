@@ -4,6 +4,10 @@ A double-entry payment ledger where every transfer is scored by a fraud model in
 and is **approved, held or blocked**. If the model is slow or down, the ledger falls back to simple rules
 instead of stopping payments.
 
+An **AI support agent** works on top of this ledger: it answers questions about payments and prepares disputes,
+but can't move money without a human's confirmation. Its code is in
+[ai-agent-llm-gateway](https://github.com/prakashkumariitg/ai-agent-llm-gateway).
+
 > Status: **ledger and risk service connected** (23 Dec 2026): every transfer is scored by the model, with a
 > 50 ms timeout, a circuit breaker and a rules fallback. Killing the risk service doesn't stop payments.
 
