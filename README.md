@@ -8,8 +8,9 @@ An **AI support agent** works on top of this ledger: it answers questions about 
 but can't move money without a human's confirmation. Its code is in
 [ai-agent-llm-gateway](https://github.com/prakashkumariitg/ai-agent-llm-gateway).
 
-> Status: **ledger and risk service connected** (23 Dec 2026): every transfer is scored by the model, with a
-> 50 ms timeout, a circuit breaker and a rules fallback. Killing the risk service doesn't stop payments.
+> Status: **MVP done** (gate passed 15 Dec 2026): every transfer is scored by the model, with a 50 ms timeout, a
+> circuit breaker and a rules fallback; load-tested with zero balance mismatches; the AI agent's disputes need a
+> human's confirmation, enforced here. Killing the risk service doesn't stop payments.
 
 ## Results so far
 
@@ -27,6 +28,27 @@ but can't move money without a human's confirmation. Its code is in
 | Load test (k6, open model, one laptop) | ledger alone: 200/s at p99 23.6 ms; with the risk service the knee drops to 50–100/s (p99 72.7 ms at 50/s); one hot payee at 100/s: p50 1.6 s. **0 balance mismatches in every run** (up to 30,542 transfers reconciled). [`docs/load-test.md`](docs/load-test.md) |
 
 Details: [`ledger-service/README.md`](ledger-service/README.md), [`risk-service/README.md`](risk-service/README.md).
+
+```mermaid
+flowchart LR
+    clients(["Clients: payment app,<br/>AI agent, k6"]) -->|"HTTP + Idempotency-Key"| api
+    subgraph ls ["ledger-service (Java 21, Spring Boot)"]
+        api["REST API<br/>idempotent writes"]
+        posting["Posting<br/>row locks in sorted order,<br/>holds, reversals"]
+        intents["Action intents + disputes<br/>scoped tokens, ownership"]
+        decider["Risk decider<br/>50 ms timeout, breaker,<br/>rules fallback"]
+        api --> posting
+        api --> intents
+        posting --> decider
+    end
+    posting --> pg[("Postgres<br/>append-only journal,<br/>balanced by trigger")]
+    intents --> pg
+    decider -->|"POST /v1/score<br/>before the DB transaction"| risk["risk-service<br/>(FastAPI + LightGBM)"]
+    risk --> redis[("Redis<br/>live features")]
+    outbox["Outbox to Kafka, saga<br/>planned"]:::planned
+    pg -.- outbox
+    classDef planned stroke-dasharray: 5 5,color:#777
+```
 
 ## Structure
 
@@ -51,10 +73,21 @@ Details: [`ledger-service/README.md`](ledger-service/README.md), [`risk-service/
 
 Shared services (Postgres, Redis) come from [`../0-dev-platform`](../0-dev-platform).
 
-**Known gaps (planned for January):** bearer tokens are checked only on action intents and disputes; accounts,
-transfers and balances still accept anonymous calls, and the reviewer endpoints (`/post`, `/void`) don't check
-`ledger:review` yet. Tokens are static dev tokens, not signed and expiring ones
-([ADR 0010](docs/decisions/0010-action-intents-scoped-tokens-and-ownership.md)).
+## Limitations
+
+- **Synthetic data.** The fraud model (PR-AUC 0.94 on a later time period) was trained and tested on generated
+  data with known fraud patterns. It has never seen real fraud; real PR-AUC would be lower.
+- **One laptop.** k6, the services and the databases share 16 CPUs, so throughput numbers are lower bounds for
+  this machine. Each load-test rate ran once. Next: repeat 3×, and run k6 on another machine.
+- **The fraud service is the bottleneck.** One Python process: the knee drops from 200–400/s (ledger alone) to
+  50–100/s. The breaker opens after 5 failures in a row, so a short load step trips it. Next: more processes, and
+  a failure-rate breaker.
+- **Hot accounts.** One payee receiving ~100/s collapses latency for everyone (row lock + pool). Next: test
+  whether credits need the payee's lock; add a lock timeout.
+- **Auth is partial.** Tokens are checked only on action intents and disputes. Accounts, transfers and balances
+  still accept anonymous calls, and the reviewer endpoints don't check `ledger:review`. Tokens are static dev
+  tokens ([ADR 0010](docs/decisions/0010-action-intents-scoped-tokens-and-ownership.md)). January.
+- **Not built yet:** outbox to Kafka, saga, chaos tests, drift monitoring (January–February).
 
 ## Design decisions
 
