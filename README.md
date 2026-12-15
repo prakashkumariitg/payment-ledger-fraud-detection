@@ -19,6 +19,7 @@ instead of stopping payments.
 | Risk service latency (HTTP, laptop) | p99 11 ms (inside the service 5.5 ms); ledger timeout 50 ms |
 | Risk service killed mid-traffic | every payment still completes (~30 ms, decided by rules); breaker opens after 5 failures, closes by itself when the service is back |
 | One payment, traced (Jaeger) | one trace across Java and Python: ledger 39 ms total, risk call 11.5 ms, of which the risk service 7.6 ms (features 2.2, predict 0.4, record 3.2); the first call after startup took 38 of the 50 ms budget |
+| End-to-end demo, one command from a clean clone | the model holds a ₹40,000 payment → the AI agent explains it → prepares a dispute → **its own token gets 403 when it tries to confirm** → the human confirms → hold voided, ₹40,000 released, books consistent. [`../0-dev-platform/demo`](../0-dev-platform/demo) |
 | Load test (k6, open model, one laptop) | ledger alone: 200/s at p99 23.6 ms; with the risk service the knee drops to 50–100/s (p99 72.7 ms at 50/s); one hot payee at 100/s: p50 1.6 s. **0 balance mismatches in every run** (up to 30,542 transfers reconciled). [`docs/load-test.md`](docs/load-test.md) |
 
 Details: [`ledger-service/README.md`](ledger-service/README.md), [`risk-service/README.md`](risk-service/README.md).
@@ -41,9 +42,15 @@ Details: [`ledger-service/README.md`](ledger-service/README.md), [`risk-service/
 | Risk service: Redis features, cost cut-offs, reasons | ✅ 22 Dec |
 | Ledger → risk call with 50 ms timeout and rules fallback | ✅ 23 Dec |
 | k6 load test: TPS, p50/p99, zero balance mismatches | ✅ 29 Dec (done 14 Dec) |
+| Action intents, disputes, scoped tokens, ownership (minimal, for the demo) | ✅ 30 Dec (done 15 Dec) |
 | Outbox → Kafka, saga, chaos tests, drift monitoring | Jan–Feb |
 
 Shared services (Postgres, Redis) come from [`../0-dev-platform`](../0-dev-platform).
+
+**Known gaps (planned for January):** bearer tokens are checked only on action intents and disputes; accounts,
+transfers and balances still accept anonymous calls, and the reviewer endpoints (`/post`, `/void`) don't check
+`ledger:review` yet. Tokens are static dev tokens, not signed and expiring ones
+([ADR 0010](docs/decisions/0010-action-intents-scoped-tokens-and-ownership.md)).
 
 ## Design decisions
 

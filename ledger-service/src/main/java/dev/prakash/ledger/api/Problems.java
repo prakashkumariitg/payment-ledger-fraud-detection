@@ -20,7 +20,12 @@ public final class Problems {
             Map.entry("transfer_not_reversible", "Transfer not reversible"),
             Map.entry("already_reversed", "Already reversed"),
             Map.entry("idempotency_request_in_progress", "Request in progress"),
-            Map.entry("idempotency_key_reused", "Idempotency key reused"));
+            Map.entry("idempotency_key_reused", "Idempotency key reused"),
+            Map.entry("unauthorized", "Unauthorized"),
+            Map.entry("insufficient_scope", "Insufficient scope"),
+            Map.entry("transfer_not_disputable", "Transfer not disputable"),
+            Map.entry("already_disputed", "Already disputed"),
+            Map.entry("intent_not_awaiting_confirmation", "Intent not awaiting confirmation"));
 
     private Problems() {
     }
@@ -30,6 +35,8 @@ public final class Problems {
         return switch (code) {
             case "validation_error" -> HttpStatus.BAD_REQUEST;
             case "not_found" -> HttpStatus.NOT_FOUND;
+            case "unauthorized" -> HttpStatus.UNAUTHORIZED;          // who are you?
+            case "insufficient_scope" -> HttpStatus.FORBIDDEN;       // you may not
             case "idempotency_request_in_progress" -> HttpStatus.CONFLICT;
             default -> HttpStatus.UNPROCESSABLE_CONTENT;
         };

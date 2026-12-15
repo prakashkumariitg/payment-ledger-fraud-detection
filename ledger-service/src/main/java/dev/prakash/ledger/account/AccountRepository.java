@@ -37,6 +37,11 @@ public class AccountRepository {
      * Row-locks the account until the transaction ends (COMMIT or ROLLBACK). Other transactions that try to lock
      * the same account wait. Returns false if the account does not exist.
      */
+    /** The user this account belongs to (tokens act for a user). */
+    public void setOwner(String id, String ownerId) {
+        jdbc.sql("UPDATE accounts SET owner_id = :owner WHERE id = :id").param("owner", ownerId).param("id", id).update();
+    }
+
     public boolean lockForUpdate(String id) {
         return jdbc.sql("SELECT id FROM accounts WHERE id = :id FOR UPDATE")
                 .param("id", id)

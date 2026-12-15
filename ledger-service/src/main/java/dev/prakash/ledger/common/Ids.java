@@ -15,6 +15,14 @@ public final class Ids {
         return "acc_" + UlidCreator.getMonotonicUlid();
     }
 
+    public static String newIntentId() {
+        return "int_" + UlidCreator.getMonotonicUlid();
+    }
+
+    public static String newDisputeId() {
+        return "dsp_" + UlidCreator.getMonotonicUlid();
+    }
+
     public static String newTransferId() {
         return "trf_" + UlidCreator.getMonotonicUlid();
     }

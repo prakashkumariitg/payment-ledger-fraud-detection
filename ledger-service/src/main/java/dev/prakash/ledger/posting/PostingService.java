@@ -110,6 +110,23 @@ public class PostingService {
         return new PostedTransfer(transfers.findById(t.id()).orElseThrow(), List.of());
     }
 
+    /**
+     * For a confirmed dispute by the payer: voids the transfer if it is still a live hold, else changes nothing
+     * (it may have been posted by a reviewer or expired meanwhile). Joins the caller's transaction.
+     */
+    @Transactional
+    public boolean voidIfStillHeld(String transferId) {
+        Transfer t = transfers.findById(transferId)
+                .orElseThrow(() -> LedgerException.notFound("transfer", transferId));
+        lockInOrder(t.sourceAccountId(), t.destinationAccountId());
+        t = transfers.lockById(transferId).orElseThrow();
+        if (!t.isHeld() || transfers.holdExpired(transferId)) {
+            return false;
+        }
+        transfers.updateStatus(t.id(), "voided");
+        return true;
+    }
+
     /** Tidies the status column of overdue holds. Correctness does not depend on this running on time. */
     @Transactional
     public int expireDueHolds() {

@@ -47,7 +47,7 @@ public class AccountController {
         // The public API only creates user accounts. System accounts are created by migrations.
         return idempotency.execute(IdempotencyKeys.OWNER_UNTIL_AUTH, idempotencyKey, "POST", "/v1/accounts", body, 201,
                 () -> AccountResponse.from(
-                        accounts.create(body.ownerName(), body.currency(), AccountType.USER, body.metadata())))
+                        accounts.create(body.ownerName(), body.currency(), AccountType.USER, body.metadata(), body.ownerId())))
                 .toResponseEntity();
     }
 

@@ -23,6 +23,16 @@ public class AccountService {
     }
 
     @Transactional
+    public Account create(String ownerName, String currency, AccountType type, Map<String, String> metadata,
+            String ownerId) {
+        Account account = create(ownerName, currency, type, metadata);
+        if (ownerId != null) {
+            accounts.setOwner(account.id(), ownerId);
+        }
+        return account;
+    }
+
+    @Transactional
     public Account create(String ownerName, String currency, AccountType type, Map<String, String> metadata) {
         if (ownerName == null || ownerName.isBlank() || ownerName.length() > 200) {
             throw LedgerException.validation("owner_name must be 1-200 characters");

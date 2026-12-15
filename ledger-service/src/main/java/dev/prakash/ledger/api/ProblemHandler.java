@@ -26,7 +26,12 @@ public class ProblemHandler {
 
     @ExceptionHandler(LedgerException.class)
     ResponseEntity<Problem> ledger(LedgerException e) {
-        return problem(Problems.statusFor(e.code()), e.code(), e.getMessage());
+        ResponseEntity<Problem> r = problem(Problems.statusFor(e.code()), e.code(), e.getMessage());
+        if ("unauthorized".equals(e.code())) {      // RFC 6750: say which scheme to use
+            return ResponseEntity.status(r.getStatusCode()).header("WWW-Authenticate", "Bearer")
+                    .contentType(PROBLEM_JSON).body(r.getBody());
+        }
+        return r;
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

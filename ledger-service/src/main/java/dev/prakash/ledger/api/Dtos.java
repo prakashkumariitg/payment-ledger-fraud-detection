@@ -9,6 +9,7 @@ import dev.prakash.ledger.posting.Transfer;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 
@@ -25,7 +26,8 @@ public final class Dtos {
     public record CreateAccountRequest(
             @NotBlank @Size(max = 200) String ownerName,
             @NotNull String currency,
-            Map<String, String> metadata) {
+            Map<String, String> metadata,
+            @Pattern(regexp = "^usr_[a-z0-9_]{1,40}$", message = "must look like usr_asha") String ownerId) {
     }
 
     public record CreateTransferRequest(
