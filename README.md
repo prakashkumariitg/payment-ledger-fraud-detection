@@ -14,18 +14,21 @@ but can't move money without a human's confirmation. Its code is in
 
 ## Results so far
 
-| What | Result |
-|---|---|
-| 100 identical requests at once (one Idempotency-Key) | exactly 1 transfer |
-| 50 parallel ₹100 transfers from ₹1,000 | exactly 10 succeed, balance ₹0 (without row locks: 13, balance −₹300) |
-| 100 opposite transfers at once | 0 deadlocks |
-| Fraud model, test period (time split, synthetic data) | PR-AUC 0.94; at a cut-off chosen on validation: 85% precision, 94% recall (rules: 45% / 73%) |
-| Cost of fraud decisions, 9 test days | ₹60k with cost-based cut-offs vs ₹2.5 lakh with rules and ₹27 lakh approving everything |
-| Risk service latency (HTTP, laptop) | p99 11 ms (inside the service 5.5 ms); ledger timeout 50 ms |
-| Risk service killed mid-traffic | every payment still completes (~30 ms, decided by rules); breaker opens after 5 failures, closes by itself when the service is back |
-| One payment, traced (Jaeger) | one trace across Java and Python: ledger 39 ms total, risk call 11.5 ms, of which the risk service 7.6 ms (features 2.2, predict 0.4, record 3.2); the first call after startup took 38 of the 50 ms budget |
-| End-to-end demo, one command from a clean clone | the model holds a ₹40,000 payment → the AI agent explains it → prepares a dispute → **its own token gets 403 when it tries to confirm** → the human confirms → hold voided, ₹40,000 released, books consistent. [`../0-dev-platform/demo`](../0-dev-platform/demo) |
-| Load test (k6, open model, one laptop) | ledger alone: 200/s at p99 23.6 ms; with the risk service the knee drops to 50–100/s (p99 72.7 ms at 50/s); one hot payee at 100/s: p50 1.6 s. **0 balance mismatches in every run** (up to 30,542 transfers reconciled). [`docs/load-test.md`](docs/load-test.md) |
+| What I tested | What happened | How, and the catch |
+|---|---|---|
+| The same payment request sent 100 times at once, one Idempotency-Key | **1 transfer** created | a retry can never pay twice; Postgres test in CI |
+| 50 payments of ₹100 at once from an account holding ₹1,000 | **exactly 10 succeed**, balance ends at ₹0 | without row locks the same test lets 13 through and the balance ends at −₹300 |
+| 100 payments at once in opposite directions (A→B and B→A) | **0 deadlocks** | every transaction locks accounts in the same (sorted) order |
+| Fraud model on days it never saw (trained on days 0–41, tested on 51–59) | **PR-AUC 0.94** (random guessing: 0.01); 85% precision at 94% recall | **synthetic data** with known fraud patterns, so real numbers would be lower; hand-written rules: 45% / 73% |
+| What the fraud decisions cost over those 9 test days | **₹60k** with cut-offs chosen by cost | rules: ₹2.5 lakh; approving everything: ₹27 lakh; costs are my written assumptions (a review ₹50, a missed fraud its amount) |
+| Fraud check latency, laptop | **p99 11 ms** over HTTP (5.5 ms inside the service) | the ledger waits at most 50 ms, then decides by rules |
+| Fraud service killed while payments flow | **every payment still completes** (~30 ms, decided by rules) | after 5 failures in a row the ledger stops calling it; it starts again by itself when the service is back |
+| One payment, traced through Java and Python | **39 ms** in the ledger, of which 11.5 ms the fraud call | the first call after startup used 38 of the 50 ms budget (cold start) |
+| Load: the ledger alone | **200 payments/s with p99 23.6 ms** | one laptop runs everything; fraud check off; 60 s; one run |
+| Load: with the fraud model | slows down between **50 and 100 payments/s** (p99 73 ms at 50/s) | the single Python fraud process is the bottleneck, not the ledger |
+| Load: half of all payments to one payee | median **1.6 s** for everyone | the payee's row lock allows one payment at a time, and waiting payments hold DB connections; 10 busy payees: no effect |
+| After every load run | **0 balance mismatches** (up to 30,542 payments checked per run) | invariant checks + "rows created = payments the test saw succeed" ([`docs/load-test.md`](docs/load-test.md)) |
+| End-to-end demo from a fresh clone, one command | **9/9 checks pass**; the AI agent's own attempt to confirm gets **403** | the fraud model holds ₹40,000 → agent explains → human confirms → hold cancelled, money back ([`../0-dev-platform/demo`](../0-dev-platform/demo)) |
 
 Details: [`ledger-service/README.md`](ledger-service/README.md), [`risk-service/README.md`](risk-service/README.md).
 
