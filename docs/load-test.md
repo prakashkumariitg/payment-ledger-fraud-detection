@@ -77,3 +77,25 @@ a point, not a value. Possible causes, none tested: run-to-run noise, other work
 database (~150k transfers from earlier runs), and the metrics-export fix. Until repeats exist, quote ranges: ledger
 alone 200/s at p99 24–45 ms; with risk 50/s at p99 29–73 ms.
 
+## Repeats: 3 runs each, fresh database each (16 Dec 2026)
+
+Each run got a brand-new Postgres container, and the risk service a flushed Redis database, so database size can't
+differ between runs. The runs alternated (with risk, ledger alone, with risk, …) so slow drift on the laptop hits
+both configurations. Ledger jar rebuilt from `ab7424d`.
+
+| Config | Run 1 | Run 2 | Run 3 | **p99 median** | Range | Notes |
+|---|---|---|---|---|---|---|
+| with risk, 50/s | 28.1 ms | 29.5 | 30.5 | **29.5 ms** | 28.1–30.5 | fallbacks 0 / 1 / 0; p50 ~24 ms |
+| ledger alone, 200/s | 23.8 ms | 25.8 | 69.5 | **25.8 ms** | 23.8–69.5 | run 3: max 640 ms, 25 iterations dropped (the target rate wasn't fully delivered) |
+
+All 6 runs: books consistent, every row accounted for, 0 errors.
+
+**What this says:**
+- With risk at 50/s, p99 is ~29 ms and stable. The 14 Dec 72.7 ms (15 timeouts) was not reproduced; it was a single
+  run on an older code version and a database already holding earlier runs.
+- The ledger alone is usually ~24–26 ms, but one run in three had a single ~0.6 s stall that pulled its p99 to
+  69.5 ms. So the 16 Dec 44.5 ms was probably the same kind of stall, not the bigger database. Cause not found:
+  candidates are a JVM GC pause, a Postgres checkpoint, or Windows itself; next time, run with `-Xlog:gc` and
+  Postgres `log_checkpoints=on` to tell them apart.
+- Quote the median with the range, never the best run.
+
