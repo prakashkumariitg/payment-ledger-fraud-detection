@@ -18,6 +18,7 @@ import dev.prakash.ledger.account.AccountRepository;
 import dev.prakash.ledger.account.AccountService;
 import dev.prakash.ledger.account.AccountType;
 import dev.prakash.ledger.audit.InvariantChecker;
+import dev.prakash.ledger.outbox.OutboxRepository;
 import dev.prakash.ledger.posting.JournalEntryRepository;
 import dev.prakash.ledger.posting.PostTransferCommand;
 import dev.prakash.ledger.posting.PostingService;
@@ -61,6 +62,7 @@ class ResilientRiskDeciderTest {
     @Autowired RulesRiskDecider rules;
     @Autowired InvariantChecker invariants;
     @Autowired JsonMapper json;
+    @Autowired OutboxRepository outbox;
 
     HttpServer server;
     final AtomicReference<Mode> mode = new AtomicReference<>(Mode.HOLD);
@@ -133,7 +135,7 @@ class ResilientRiskDeciderTest {
     }
 
     private PostingService posting(RiskDecider decider) {
-        return new PostingService(accountRepository, transfers, entries, decider, tx, Duration.ofHours(24));
+        return new PostingService(accountRepository, transfers, entries, decider, tx, Duration.ofHours(24), outbox);
     }
 
     private Transfer pay(PostingService posting, long amount) {

@@ -42,6 +42,9 @@ public class LedgerAuditEndpoint {
         result.put("transfers", byStatus.values().stream().mapToLong(Long::longValue).sum());
         result.put("transfersByStatus", byStatus);
         result.put("journalEntries", jdbc.sql("SELECT COUNT(*) FROM journal_entries").query(Long.class).single());
+        result.put("outboxEvents", jdbc.sql("SELECT COUNT(*) FROM outbox").query(Long.class).single());
+        result.put("outboxUnpublished",
+                jdbc.sql("SELECT COUNT(*) FROM outbox WHERE published_at IS NULL").query(Long.class).single());
         result.put("accounts", jdbc.sql("SELECT COUNT(*) FROM accounts").query(Long.class).single());
         return result;
     }

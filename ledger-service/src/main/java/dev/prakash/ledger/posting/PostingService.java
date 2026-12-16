@@ -12,6 +12,7 @@ import dev.prakash.ledger.account.AccountType;
 import dev.prakash.ledger.common.Ids;
 import dev.prakash.ledger.common.LedgerException;
 import dev.prakash.ledger.common.Metadata;
+import dev.prakash.ledger.outbox.OutboxRepository;
 import dev.prakash.ledger.risk.RiskDecider;
 import dev.prakash.ledger.risk.RiskDecision;
 import dev.prakash.ledger.risk.RiskRequest;
@@ -34,6 +35,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * locks the transfer row and re-checks its status, so post / void / expiry can't both win.
  *
  * <p>The fraud decision is fetched BEFORE any lock is taken: slow work never happens while holding locks.
+ *
+ * <p>Every state change also writes one outbox event in the same transaction (ADR 0011).
  */
 @Service
 public class PostingService {
@@ -44,9 +47,12 @@ public class PostingService {
     private final RiskDecider risk;
     private final TransactionTemplate tx;
     private final Duration holdFor;
+    private final OutboxRepository outbox;
 
     public PostingService(AccountRepository accounts, TransferRepository transfers, JournalEntryRepository entries,
-            RiskDecider risk, TransactionTemplate tx, @Value("${ledger.holds.ttl:PT24H}") Duration holdFor) {
+            RiskDecider risk, TransactionTemplate tx, @Value("${ledger.holds.ttl:PT24H}") Duration holdFor,
+            OutboxRepository outbox) {
+        this.outbox = outbox;
         this.accounts = accounts;
         this.transfers = transfers;
         this.entries = entries;
@@ -76,17 +82,20 @@ public class PostingService {
 
         if (decision.isBlock()) {   // recorded for the audit trail; no money moves, so no funds check
             transfers.insert(newTransfer(transferId, cmd, "blocked", decision));
+            outbox.recordTransferEvent(transferId);
             return new PostedTransfer(transfers.findById(transferId).orElseThrow(), List.of());
         }
 
         requireAvailable(source, cmd.amount());
         if (decision.isHold()) {    // reserve: counted in pending_debits until posted, voided or expired
             transfers.insert(newTransfer(transferId, cmd, "held", decision), holdFor);
+            outbox.recordTransferEvent(transferId);
             return new PostedTransfer(transfers.findById(transferId).orElseThrow(), List.of());
         }
 
         transfers.insert(newTransfer(transferId, cmd, "posted", decision));
         writeEntries(transferId, source.id(), destination.id(), cmd.amount(), cmd.currency(), null);
+        outbox.recordTransferEvent(transferId);
         return new PostedTransfer(transfers.findById(transferId).orElseThrow(), entries.findByTransferId(transferId));
     }
 
@@ -99,6 +108,7 @@ public class PostingService {
         // No funds check needed: the amount was reserved, so available stays >= 0 when it becomes posted.
         writeEntries(t.id(), t.sourceAccountId(), t.destinationAccountId(), t.amount(), t.currency(), null);
         transfers.updateStatus(t.id(), "posted");
+        outbox.recordTransferEvent(t.id());
         return new PostedTransfer(transfers.findById(t.id()).orElseThrow(), entries.findByTransferId(t.id()));
     }
 
@@ -107,6 +117,7 @@ public class PostingService {
     public PostedTransfer voidHeld(String transferId) {
         Transfer t = lockHeld(transferId);
         transfers.updateStatus(t.id(), "voided");
+        outbox.recordTransferEvent(t.id());
         return new PostedTransfer(transfers.findById(t.id()).orElseThrow(), List.of());
     }
 
@@ -124,6 +135,7 @@ public class PostingService {
             return false;
         }
         transfers.updateStatus(t.id(), "voided");
+        outbox.recordTransferEvent(t.id());
         return true;
     }
 
@@ -177,6 +189,7 @@ public class PostingService {
             entries.insert(reversal);
             written.add(reversal);
         }
+        outbox.recordTransferEvent(reversalId);
         return new PostedTransfer(transfers.findById(reversalId).orElseThrow(), entries.findByTransferId(reversalId));
     }
 

@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Optional;
 
 import dev.prakash.ledger.common.JsonColumns;
+import dev.prakash.ledger.outbox.OutboxRepository;
 import dev.prakash.ledger.risk.RiskDecision;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -69,7 +70,6 @@ public class TransferRepository {
                 .param("id", id).query(this::map).optional();
     }
 
-    /** Row-locks the transfer until the transaction ends, so post / void / expiry can't overlap. */
     /**
      * Newest first, keyset-paged: {@code beforeId} is the last id of the previous page. ULIDs sort by creation time,
      * so "newest first" is ORDER BY id DESC and the id itself is the cursor. With an account, each half of the
@@ -95,6 +95,7 @@ public class TransferRepository {
                 .query(this::map).list();
     }
 
+    /** Row-locks the transfer until the transaction ends, so post / void / expiry can't overlap. */
     public Optional<Transfer> lockById(String id) {
         return jdbc.sql("SELECT " + COLUMNS + " FROM transfers WHERE id = :id FOR UPDATE")
                 .param("id", id).query(this::map).optional();
@@ -120,14 +121,22 @@ public class TransferRepository {
     }
 
     /**
-     * Marks overdue holds as expired. Safe against a concurrent post/void: under READ COMMITTED, the UPDATE waits
-     * for a row locked by post/void, then re-checks status = 'held' and skips rows that were resolved.
+     * Marks overdue holds as expired, with one outbox event per expired hold in the same statement. Safe against a
+     * concurrent post/void: under READ COMMITTED, the UPDATE waits for a row locked by post/void, then re-checks
+     * status = 'held' and skips rows that were resolved.
      */
     public int expireDueHolds() {
         return jdbc.sql("""
-                UPDATE transfers SET status = 'expired', updated_at = now()
-                 WHERE status = 'held' AND hold_expires_at <= now()
-                """).update();
+                WITH expired AS (
+                  UPDATE transfers SET status = 'expired', updated_at = now()
+                   WHERE status = 'held' AND hold_expires_at <= now()
+                  RETURNING *),
+                events AS (
+                  INSERT INTO outbox (type, aggregate_id, payload)
+                  SELECT 'transfer.expired', t.id, %s FROM expired t
+                  RETURNING 1)
+                SELECT COUNT(*) FROM events
+                """.formatted(OutboxRepository.PAYLOAD)).query(Integer.class).single();
     }
 
     public Optional<String> findReversalOf(String transferId) {
