@@ -72,8 +72,8 @@ means a pause can't test lost messages; that needs a network-fault proxy (Toxipr
 
 ## Consequences
 
-- One extra INSERT per state change, inside the money transaction. Its latency cost is measured against the
-  pre-outbox baseline (200/s, three runs, quiet machine) in `docs/load-test.md`.
+- One extra INSERT per state change, inside the money transaction. Measured against the
+  pre-outbox build at 200/s, 3 quiet runs each: p99 26.0 vs 23.8 ms, p50 18.4 vs 17.6 ms (`docs/load-test.md`).
 - Payments no longer depend on the broker being up; events may arrive up to ~100 ms late, or later during an outage.
 - Limitations: two relays could interleave batches and break per-transfer order (scale out by partitioning the work
   by key); a poison message blocks its partition (a dead-letter topic is the next step); the consumer shares the

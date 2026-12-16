@@ -54,7 +54,7 @@ never created a row. Raw rows: `load/results/runs.jsonl`.
    negative)? Sub-accounts for merchant-style hot accounts; `lock_timeout` to fail fast instead of draining the pool.
 7. **Decision mix differs:** the model held ~29% of this random traffic (new payees), the rules 1–5% (velocity only).
    Holds write no journal entries, so this slightly favours the with-risk runs.
-8. **Lead, not a result:** LightGBM limited to one thread (`OMP_NUM_THREADS=1`) at 100/s: p95 93.9 → 30.6 ms, p99
+8. **Lead, confirmed on 17 Dec (see the quiet re-run below):** LightGBM limited to one thread (`OMP_NUM_THREADS=1`) at 100/s: p95 93.9 → 30.6 ms, p99
    321 → 163 ms, timeouts 70 → 20, but the breaker still opened once. One run each: needs repeats before any claim.
 
 ## Not done / next
@@ -99,3 +99,38 @@ All 6 runs: books consistent, every row accounted for, 0 errors.
   Postgres `log_checkpoints=on` to tell them apart.
 - Quote the median with the range, never the best run.
 
+
+## Quiet re-run: every configuration, 3 runs each (night of 16–17 Dec 2026)
+
+Earlier runs overlapped another CPU-heavy program on the laptop. Every configuration above was re-run 3 times
+unattended, each on a fresh Postgres container and a flushed Redis database, through `scripts/machine_watch.py`
+(all 36 runs judged quiet: other processes averaged ~3% of the CPU). Medians of 3, p99 range in brackets:
+
+| Config | Rate | p50 | p95 | **p99** (range) | Achieved | Earlier (shared CPU) p99 |
+|---|---|---|---|---|---|---|
+| with risk | 50/s | 21.3 ms | 24.3 | **27.2** (25.4–28.8) | 50.0/s | 29.5 (28.1–72.7) |
+| with risk | 100/s | 21.1 | 29.4 | **72.0** (72.0–78.8) | 100.0/s | 321 |
+| with risk, `OMP_NUM_THREADS=1` | 100/s | 20.1 | 24.1 | **27.0** (26.9–27.1) | 100.0/s | 163 |
+| with risk | 200/s | 18.9 | 461 | **968** (647–1,480) | 198.4/s | 1,580 |
+| with risk | 400/s | 280 | 2,898 | **3,875** (1,836–4,712) | 354.2/s | 3,981 |
+| ledger alone | 50/s | 17.9 | 20.6 | **24.6** (23.6–25.0) | 50.0/s | 25.2 |
+| ledger alone | 100/s | 16.8 | 19.0 | **23.1** (21.9–23.6) | 100.0/s | 22.9 |
+| ledger alone | 200/s | 17.6 | 20.3 | **23.8** (22.2–23.8) | 200.0/s | 25.8 (23.8–69.5) |
+| ledger alone | 400/s | 17.6 | 24.1 | **35.9** (31.1–99.1) | 400.0/s | 369 |
+| ledger alone, 10 hot payees | 200/s | 17.9 | 21.5 | **26.9** (26.6–27.1) | 200.0/s | 26.2 |
+| ledger alone, 1 hot payee | 200/s | 1,812 | 3,526 | **4,575** (4,125–4,946) | 191.6/s | 4,535 |
+| ledger alone + outbox relay (`89a5e1a`) | 200/s | 18.4 | 21.5 | **26.0** (24.3–26.2) | 200.0/s | (new) |
+
+All 36 runs: books consistent, every row accounted for, 0 errors.
+
+**What changed:**
+- **The ledger alone handles 400/s** (p99 35.9 ms). The earlier 369 ms was the shared CPU, not the ledger.
+- **The 0.64 s stall did not recur** in 3 quiet runs at 200/s (max 55–56 ms each): it most likely came from the
+  other program, so the GC/checkpoint investigation is dropped unless it reappears.
+- **The fraud service's knee is between 100 and 200/s, not 50–100/s.** At 100/s the default threading gives
+  p99 72 ms and 14 fallbacks; with LightGBM on one thread, 27 ms and 0 fallbacks, 3 runs each with tight ranges.
+  Each prediction is tiny, so spreading it across 16 threads costs more in coordination than it saves.
+  Next: make one thread the default and re-measure 200/s.
+- **The outbox costs ~2 ms at p99** at 200/s (26.0 vs 23.8 ms; p50 18.4 vs 17.6): one extra INSERT per state
+  change, inside the same transaction.
+- One hot payee still collapses latency (p50 1.8 s): a real limit, not noise.

@@ -24,9 +24,9 @@ but can't move money without a human's confirmation. Its code is in
 | Fraud check latency, laptop | **p99 11 ms** over HTTP (5.5 ms inside the service) | the ledger waits at most 50 ms, then decides by rules |
 | Fraud service killed while payments flow | **every payment still completes** (~30 ms, decided by rules) | after 5 failures in a row the ledger stops calling it; it starts again by itself when the service is back |
 | One payment, traced through Java and Python | **39 ms** in the ledger, of which 11.5 ms the fraud call | the first call after startup used 38 of the 50 ms budget (cold start) |
-| Load: the ledger alone | **200 payments/s, p99 median 25.8 ms** over 3 runs (23.8 / 25.8 / 69.5) | one laptop runs everything; fraud check off; 60 s each, fresh database each. The third run had one 0.64 s stall (cause not found yet) |
-| Load: with the fraud model | slows down between **50 and 100 payments/s** (at 50/s: p99 median 29.5 ms over 3 runs, 28.1–30.5) | the single Python fraud process is the bottleneck, not the ledger |
-| Load: half of all payments to one payee | median **1.6 s** for everyone | the payee's row lock allows one payment at a time, and waiting payments hold DB connections; 10 busy payees: no effect |
+| Load: the ledger alone | **400 payments/s, p99 median 35.9 ms**; 200/s: 23.8 ms (3 runs each, quiet machine) | one laptop runs everything; fraud check off; 60 s each, fresh database each. An earlier 400/s run gave 369 ms while another program shared the CPU |
+| Load: with the fraud model | slows down between **100 and 200 payments/s** (100/s: p99 median 72 ms; with the model on one thread **27 ms**) | the single Python fraud process is the bottleneck, not the ledger; LightGBM's default of one thread per core contends with everything else on the laptop |
+| Load: half of all payments to one payee | median **1.8 s** for everyone | the payee's row lock allows one payment at a time, and waiting payments hold DB connections; 10 busy payees: no effect |
 | After every load run | **0 balance mismatches** (up to 30,542 payments checked per run) | invariant checks + "rows created = payments the test saw succeed" ([`docs/load-test.md`](docs/load-test.md)) |
 | Ledger killed hard mid-load (the outbox relay runs inside it), restarted 12 s later | **0 events lost**: 10,507 events at 200/s, each published and applied once by the consumer; its totals equal the ledger's balances for every account | events are written in the payment's own transaction; delivery is at-least-once, so the consumer deduplicates on event id ([ADR 0011](docs/decisions/0011-transactional-outbox-to-kafka.md)) |
 | End-to-end demo from a fresh clone, one command | **9/9 checks pass**; the AI agent's own attempt to confirm gets **403** | the fraud model holds ₹40,000 → agent explains → human confirms → hold cancelled, money back ([`../0-dev-platform/demo`](../0-dev-platform/demo)) |
@@ -86,12 +86,11 @@ Shared services (Postgres, Redis, Redpanda) come from [`../0-dev-platform`](../0
 - **Synthetic data.** The fraud model (PR-AUC 0.94 on a later time period) was trained and tested on generated
   data with known fraud patterns. It has never seen real fraud; real PR-AUC would be lower.
 - **One laptop.** k6, the services and the databases share 16 CPUs, so throughput numbers are lower bounds for
-  this machine. The two headline rates ran 3× each on fresh databases (16 Dec); the other rates ran once. One of
-  the three ledger-alone runs stalled for 0.64 s, cause not yet found. Some earlier runs overlapped other work on
-  the same laptop, so every load number is being re-measured with a quiet-machine check
-  ([`scripts/machine_watch.py`](scripts/machine_watch.py)). Next: run k6 on another machine.
+  this machine. Every configuration ran 3× on fresh databases with a quiet-machine check
+  ([`scripts/machine_watch.py`](scripts/machine_watch.py), 17 Dec); medians are quoted with ranges. Earlier
+  numbers taken while other work shared the CPU were replaced. Next: run k6 on another machine.
 - **The fraud service is the bottleneck.** One Python process: the knee drops from 200–400/s (ledger alone) to
-  50–100/s. The breaker opens after 5 failures in a row, so a short load step trips it. Next: more processes, and
+  100–200/s. The breaker opens after 5 failures in a row, so a short load step trips it. Next: more processes, and
   a failure-rate breaker.
 - **Hot accounts.** One payee receiving ~100/s collapses latency for everyone (row lock + pool). Next: test
   whether credits need the payee's lock; add a lock timeout.
