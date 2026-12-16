@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from machine_watch import QUIET_AVG, QUIET_P95, MachineWatch, describe
+from machine_watch import CRITERIA, MachineWatch, describe
 from timing_lock import TimingLock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,7 +88,7 @@ def main() -> None:
         "no transfer errors": count("transfer_errors") == 0,
         "target rate delivered (dropped_iterations == 0)": count("dropped_iterations") == 0,
         "k6 thresholds passed": k6.returncode == 0,
-        f"machine quiet (other CPU avg <= {QUIET_AVG:g}%, p95 <= {QUIET_P95:g}%)": bool(machine.get("quiet")),
+        f"machine quiet ({CRITERIA})": bool(machine.get("quiet")),
     }
     row = {
         "label": a.label, "rate": a.rate, "duration": a.duration, "accounts": a.accounts, "hot": a.hot,

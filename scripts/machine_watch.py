@@ -1,18 +1,27 @@
-"""Was the machine quiet while we measured? Records CPU use during a timed run, split into the system under test
-and everything else, so every timing number carries its own evidence.
+"""Was the machine quiet while we measured? Every timing number should carry its own evidence.
 
 Why: on 14 and 16 Dec some load tests overlapped another project's C++ builds and benchmarks on the same laptop,
-and nothing in the results showed it. "Other CPU" is total CPU minus the system under test, so it also counts
-short-lived processes (compilers) that a per-process listing misses.
+and nothing in the results showed it.
+
+How it decides (calibrated on this laptop, 16 Dec 2026, 8 cores / 16 threads):
+- Competing programs show up as PROCESSES. Every 10 s, the CPU of every process that is not the system under test
+  (the measuring process and its children, e.g. k6; whatever listens on the given ports, e.g. the ledger and the
+  risk service; Docker's VM and port relay; the Windows kernel) is summed: "named other".
+- Builds launch compiler after compiler, each living a few seconds, which a 10 s scan can miss. So new processes
+  are counted every second (listing process ids costs ~0.2 ms): "spawned".
+- "Total minus the system under test" is NOT used to decide: Docker's VM accounting is off in both directions
+  (idle: processes summed to 15.3% of a 10.6% total; at 200/s: ~7 points of the total belonged to no process, half
+  of it interrupt/DPC time from the network traffic the test itself creates). It's recorded as "unaccounted".
+
+Quiet = named other avg <= 5% of the machine, no 10 s window above 15%, and few spawned processes.
+Idle reads ~2-3% (screen compositor, Task Manager); one busy background core adds 6.25%.
 
 As a wrapper (also takes the timing lock):
     python scripts/machine_watch.py --label risk-bench --sut-port 8090 -- python risk-service/scripts/bench.py
 In code:
     with MachineWatch(sut_ports=[8080, 8090]) as watch:
         ...
-    watch.report()   # {"quiet": True, "other_avg": 0.8, "other_p95": 2.1, "top_other": [...], ...}
-
-Percentages are of the WHOLE machine (all logical cores), so one busy core on a 16-thread laptop is 6.25%.
+    watch.report()
 """
 
 import argparse
@@ -27,97 +36,97 @@ from pathlib import Path
 
 import psutil
 
-# Always part of the system under test: k6 generates the load.
-SUT_NAMES = {"com.docker.backend.exe", "k6.exe", "k6"}
-# Docker's VM: Postgres and Redis run inside it, so it's part of the system under test. Its CPU IS in Windows'
-# total (tested 16 Dec: Postgres busy on one core raised the total by ~6 points), so it's subtracted with the rest;
-# reported separately so a run shows how much of the work was the database.
-VM_NAMES = {"vmmem", "vmmemwsl"}
-# Calibrated on this laptop (8 cores / 16 threads), 16 Dec: an idle machine reads 5-7% "other" (screen compositor,
-# Task Manager, Windows, the watcher's own scans); one busy background core adds 6.25%; a C++ build adds 50-100%.
-QUIET_AVG = 10.0    # other CPU, mean over the run, % of the machine: catches even one busy background core
-QUIET_P95 = 25.0    # other CPU, 95th percentile of 1-second samples: allows brief blips, not a build
+SUT_NAMES = {"k6.exe", "k6", "vmmem", "vmmemwsl", "wslrelay.exe", "com.docker.backend.exe"}
+KERNEL_NAMES = {"system", "secure system", "registry", "memcompression", "memory compression", "interrupts"}
+NAMED_AVG = 5.0       # % of the machine, mean of the 10 s windows
+NAMED_PEAK = 15.0     # % of the machine, worst 10 s window
+SPAWN_PER_MIN = 10.0  # new non-test processes per minute (calibrated: idle ~2-5; a build-like burst ~100)
+CRITERIA = f"other processes avg <= {NAMED_AVG:g}%, worst 10 s <= {NAMED_PEAK:g}%, <= {SPAWN_PER_MIN:g} new/min"
 
 
 class MachineWatch:
-    def __init__(self, sut_ports=(), sut_pids=(), interval: float = 1.0):
-        self.sut_ports, self.extra_pids, self.interval = set(sut_ports), set(sut_pids), interval
+    def __init__(self, sut_ports=(), sut_pids=(), interval: float = 1.0, scan_every: int = 10):
+        self.sut_ports, self.extra_pids = set(sut_ports), set(sut_pids)
+        self.interval, self.scan_every = interval, scan_every
         self.ncpu = psutil.cpu_count() or 1
-        self.samples: list[dict] = []
+        self.ticks: list[dict] = []       # every second: total, interrupt+dpc
+        self.windows: list[dict] = []     # every 10 s: named other processes
+        self.spawned: list[str] = []      # names of new processes that aren't part of the test
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _sut_pids(self) -> set[int]:
-        pids = set(self.extra_pids) | {os.getpid()}
-        for root in list(pids):
-            try:
-                pids |= {c.pid for c in psutil.Process(root).children(recursive=True)}
-            except psutil.NoSuchProcess:
-                pass
+        roots = set(self.extra_pids) | {os.getpid()}
         try:
             for c in psutil.net_connections(kind="tcp"):
                 if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port in self.sut_ports and c.pid:
-                    pids.add(c.pid)
-                    pids |= {ch.pid for ch in psutil.Process(c.pid).children(recursive=True)}
-        except (psutil.AccessDenied, psutil.NoSuchProcess):
+                    roots.add(c.pid)
+        except psutil.AccessDenied:
             pass
+        pids = set(roots)
+        for root in roots:
+            try:
+                proc = psutil.Process(root)
+                pids |= {c.pid for c in proc.children(recursive=True)}
+                if root != os.getpid():       # a launcher (e.g. the venv's python.exe) owns the listener's process
+                    pids.add(proc.ppid())
+            except psutil.NoSuchProcess:
+                pass
         return pids
 
     def _run(self) -> None:
-        # Asking Windows for one process's CPU time costs ~4 ms, so all ~340 processes every second cost ~4% of the
-        # machine and slowed sampling to one per 2.3 s. Every second: total CPU and the few processes under test
-        # ("other" = total - under test, which also catches short-lived compilers). Every 10 s: one full scan, only
-        # to NAME the busy processes (each figure is that process's average over the 10 s).
         procs: dict[int, psutil.Process] = {}
+        names: dict[int, str] = {}
 
-        def cpu_of(pid: int) -> float | None:
+        def track(pid: int) -> None:
             try:
-                p = procs.get(pid) or procs.setdefault(pid, psutil.Process(pid))
-                return p.cpu_percent(None) / self.ncpu
+                p = psutil.Process(pid)
+                names[pid] = p.name().lower()
+                p.cpu_percent(None)           # prime, so the next scan measures it
+                procs[pid] = p
             except (psutil.NoSuchProcess, psutil.AccessDenied):
-                procs.pop(pid, None)
-                return None
+                names.setdefault(pid, "?")
 
-        def scan() -> list[tuple[str, float]]:
-            names: dict[str, float] = {}
-            for p in psutil.process_iter(["name"]):
-                if p.pid == 0 or p.pid in sut or p.pid in vm:
-                    continue
-                name = (p.info["name"] or "?").lower()
-                if name in SUT_NAMES or name in VM_NAMES:
-                    continue
-                try:
-                    cpu = p.cpu_percent(None) / self.ncpu
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
-                if cpu > 0:
-                    names[name] = names.get(name, 0.0) + cpu
-            return sorted(names.items(), key=lambda kv: -kv[1])[:5]
-
-        vm = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() in VM_NAMES}
-        sut = (self._sut_pids() | {p.pid for p in psutil.process_iter(["name"])
-                                   if (p.info["name"] or "").lower() in SUT_NAMES}) - vm
-        psutil.cpu_percent(None)
-        for pid in sut | vm:
-            cpu_of(pid)
-        scan()                                     # prime per-process counters for the first window
-        tick, window = 0, []
+        for pid in psutil.pids():
+            track(pid)
+        known = set(psutil.pids())
+        psutil.cpu_times_percent(None)
+        sut, tick = self._sut_pids(), 0
         while not self._stop.wait(self.interval):
             tick += 1
-            # k6 and services may start after the watch does: refresh every second (~30 ms)
-            sut = (self._sut_pids() | {p.pid for p in psutil.process_iter(["name"])
-                                       if (p.info["name"] or "").lower() in SUT_NAMES}) - vm
-            total = psutil.cpu_percent(None)
-            sut_cpu = sum(c for pid in sut if (c := cpu_of(pid)) is not None)
-            vm_cpu = sum(c for pid in vm if (c := cpu_of(pid)) is not None)
-            self.samples.append({"t": time.time(), "total": total, "sut": min(sut_cpu, total), "vm": vm_cpu,
-                                 "other": max(0.0, total - sut_cpu - vm_cpu), "top": []})
-            window.append(self.samples[-1])
-            if tick % 10 == 0:
-                top = scan()
-                for s in window:                   # every sample in the window gets the window's attribution
-                    s["top"] = top
-                window = []
+            sut = self._sut_pids()
+            c = psutil.cpu_times_percent(None)
+            self.ticks.append({"t": time.time(), "total": 100 - c.idle,
+                               "irq_dpc": getattr(c, "interrupt", 0.0) + getattr(c, "dpc", 0.0)})
+            now = set(psutil.pids())
+            for pid in now - known:
+                track(pid)
+                name = names.get(pid, "?")
+                try:
+                    parent_in_test = procs[pid].ppid() in sut if pid in procs else False
+                except psutil.NoSuchProcess:
+                    parent_in_test = False
+                if pid not in sut and not parent_in_test and name not in SUT_NAMES | KERNEL_NAMES:
+                    self.spawned.append(name)
+            known = now
+            if tick % self.scan_every == 0:
+                other, test = {}, 0.0
+                for pid, p in list(procs.items()):
+                    try:
+                        cpu = p.cpu_percent(None) / self.ncpu
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        procs.pop(pid, None)
+                        continue
+                    name = names.get(pid, "?")
+                    if pid in sut or name in SUT_NAMES:
+                        test += cpu
+                    elif pid != 0 and name not in KERNEL_NAMES and cpu > 0:
+                        other[name] = other.get(name, 0.0) + cpu
+                window = self.ticks[-self.scan_every:]
+                self.windows.append({"t": time.time(), "other": sum(other.values()), "test": test,
+                                     "total": statistics.fmean(s["total"] for s in window),
+                                     "irq_dpc": statistics.fmean(s["irq_dpc"] for s in window),
+                                     "top": sorted(other.items(), key=lambda kv: -kv[1])[:3]})
 
     def __enter__(self):
         self._thread.start()
@@ -128,37 +137,45 @@ class MachineWatch:
         self._thread.join()
 
     def report(self) -> dict:
-        if not self.samples:
-            return {"quiet": None, "samples": 0}
-        other = [s["other"] for s in self.samples]
-        p95 = statistics.quantiles(other, n=20)[-1] if len(other) >= 2 else other[0]
-        peak = max(self.samples, key=lambda s: s["other"])
-        names: dict[str, float] = {}
-        for s in self.samples:
-            for name, cpu in s["top"]:
-                names[name] = names.get(name, 0.0) + cpu / len(self.samples)
-        avg = statistics.fmean(other)
+        if not self.windows:
+            return {"quiet": None, "windows": 0}
+        minutes = max(len(self.ticks), 1) / 60
+        avg = statistics.fmean(w["other"] for w in self.windows)
+        worst = max(self.windows, key=lambda w: w["other"])
+        by_name: dict[str, float] = {}
+        for w in self.windows:
+            for n, cpu in w["top"]:
+                by_name[n] = by_name.get(n, 0.0) + cpu / len(self.windows)
+        spawned: dict[str, int] = {}
+        for n in self.spawned:
+            spawned[n] = spawned.get(n, 0) + 1
+        spawn_rate = len(self.spawned) / minutes
+        total = statistics.fmean(w["total"] for w in self.windows)
+        test = statistics.fmean(w["test"] for w in self.windows)
         return {
-            "quiet": avg <= QUIET_AVG and p95 <= QUIET_P95,
-            "samples": len(self.samples), "cores": self.ncpu,
-            "total_avg": round(statistics.fmean(s["total"] for s in self.samples), 1),
-            "sut_avg": round(statistics.fmean(s["sut"] for s in self.samples), 1),
-            "docker_vm_avg": round(statistics.fmean(s.get("vm", 0.0) for s in self.samples), 1),
-            "other_avg": round(avg, 1), "other_p95": round(p95, 1), "other_peak": round(peak["other"], 1),
-            "other_peak_at": time.strftime("%H:%M:%S", time.localtime(peak["t"])),
-            "other_peak_top": [[n, round(c, 1)] for n, c in peak["top"]],
-            "top_other": [[n, round(c, 1)] for n, c in sorted(names.items(), key=lambda kv: -kv[1])[:5]],
+            "quiet": avg <= NAMED_AVG and worst["other"] <= NAMED_PEAK and spawn_rate <= SPAWN_PER_MIN,
+            "windows": len(self.windows), "cores": self.ncpu,
+            "other_avg": round(avg, 1), "other_worst_10s": round(worst["other"], 1),
+            "other_worst_at": time.strftime("%H:%M:%S", time.localtime(worst["t"])),
+            "other_worst_top": [[n, round(c, 1)] for n, c in worst["top"]],
+            "top_other": [[n, round(c, 1)] for n, c in sorted(by_name.items(), key=lambda kv: -kv[1])[:5]],
+            "spawned_per_min": round(spawn_rate, 1),
+            "spawned_top": sorted(spawned.items(), key=lambda kv: -kv[1])[:5],
+            "total_avg": round(total, 1), "test_avg": round(test, 1),
+            "irq_dpc_avg": round(statistics.fmean(w["irq_dpc"] for w in self.windows), 1),
+            "unaccounted_avg": round(total - test - avg, 1),   # informational only, see the module docstring
         }
 
 
 def describe(r: dict) -> str:
     if r.get("quiet") is None:
-        return "machine: no samples"
+        return "machine: too short to judge"
     head = "machine quiet" if r["quiet"] else "MACHINE NOT QUIET"
     top = ", ".join(f"{n} {c}%" for n, c in r["top_other"][:3]) or "none"
-    return (f"{head}: other CPU avg {r['other_avg']}%, p95 {r['other_p95']}%, peak {r['other_peak']}% at "
-            f"{r['other_peak_at']} (busiest others: {top}); system under test {r['sut_avg']}% + Docker VM "
-            f"{r['docker_vm_avg']}%")
+    spawned = ", ".join(f"{n} x{k}" for n, k in r["spawned_top"][:3]) or "none"
+    return (f"{head}: other processes avg {r['other_avg']}%, worst 10 s {r['other_worst_10s']}% at "
+            f"{r['other_worst_at']} (busiest: {top}); new processes {r['spawned_per_min']}/min ({spawned}); "
+            f"test itself {r['test_avg']}% of the machine")
 
 
 def main() -> None:
