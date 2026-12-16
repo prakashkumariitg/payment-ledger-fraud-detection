@@ -27,8 +27,12 @@ from pathlib import Path
 
 import psutil
 
-# Always part of the system under test: Docker's VM runs Postgres and Redis; k6 generates the load.
-SUT_NAMES = {"vmmem", "vmmemwsl", "com.docker.backend.exe", "k6.exe", "k6"}
+# Always part of the system under test: k6 generates the load.
+SUT_NAMES = {"com.docker.backend.exe", "k6.exe", "k6"}
+# Docker's VM: Postgres and Redis run inside it, so it's part of the system under test. Its CPU IS in Windows'
+# total (tested 16 Dec: Postgres busy on one core raised the total by ~6 points), so it's subtracted with the rest;
+# reported separately so a run shows how much of the work was the database.
+VM_NAMES = {"vmmem", "vmmemwsl"}
 # Calibrated on this laptop (8 cores / 16 threads), 16 Dec: an idle machine reads 5-7% "other" (screen compositor,
 # Task Manager, Windows, the watcher's own scans); one busy background core adds 6.25%; a C++ build adds 50-100%.
 QUIET_AVG = 10.0    # other CPU, mean over the run, % of the machine: catches even one busy background core
@@ -77,10 +81,10 @@ class MachineWatch:
         def scan() -> list[tuple[str, float]]:
             names: dict[str, float] = {}
             for p in psutil.process_iter(["name"]):
-                if p.pid == 0 or p.pid in sut:
+                if p.pid == 0 or p.pid in sut or p.pid in vm:
                     continue
                 name = (p.info["name"] or "?").lower()
-                if name in SUT_NAMES:
+                if name in SUT_NAMES or name in VM_NAMES:
                     continue
                 try:
                     cpu = p.cpu_percent(None) / self.ncpu
@@ -90,21 +94,24 @@ class MachineWatch:
                     names[name] = names.get(name, 0.0) + cpu
             return sorted(names.items(), key=lambda kv: -kv[1])[:5]
 
-        sut = self._sut_pids() | {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() in SUT_NAMES}
+        vm = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() in VM_NAMES}
+        sut = (self._sut_pids() | {p.pid for p in psutil.process_iter(["name"])
+                                   if (p.info["name"] or "").lower() in SUT_NAMES}) - vm
         psutil.cpu_percent(None)
-        for pid in sut:
+        for pid in sut | vm:
             cpu_of(pid)
         scan()                                     # prime per-process counters for the first window
         tick, window = 0, []
         while not self._stop.wait(self.interval):
             tick += 1
             # k6 and services may start after the watch does: refresh every second (~30 ms)
-            sut = self._sut_pids() | {p.pid for p in psutil.process_iter(["name"])
-                                      if (p.info["name"] or "").lower() in SUT_NAMES}
+            sut = (self._sut_pids() | {p.pid for p in psutil.process_iter(["name"])
+                                       if (p.info["name"] or "").lower() in SUT_NAMES}) - vm
             total = psutil.cpu_percent(None)
             sut_cpu = sum(c for pid in sut if (c := cpu_of(pid)) is not None)
-            self.samples.append({"t": time.time(), "total": total, "sut": min(sut_cpu, total),
-                                 "other": max(0.0, total - sut_cpu), "top": []})
+            vm_cpu = sum(c for pid in vm if (c := cpu_of(pid)) is not None)
+            self.samples.append({"t": time.time(), "total": total, "sut": min(sut_cpu, total), "vm": vm_cpu,
+                                 "other": max(0.0, total - sut_cpu - vm_cpu), "top": []})
             window.append(self.samples[-1])
             if tick % 10 == 0:
                 top = scan()
@@ -136,6 +143,7 @@ class MachineWatch:
             "samples": len(self.samples), "cores": self.ncpu,
             "total_avg": round(statistics.fmean(s["total"] for s in self.samples), 1),
             "sut_avg": round(statistics.fmean(s["sut"] for s in self.samples), 1),
+            "docker_vm_avg": round(statistics.fmean(s.get("vm", 0.0) for s in self.samples), 1),
             "other_avg": round(avg, 1), "other_p95": round(p95, 1), "other_peak": round(peak["other"], 1),
             "other_peak_at": time.strftime("%H:%M:%S", time.localtime(peak["t"])),
             "other_peak_top": [[n, round(c, 1)] for n, c in peak["top"]],
@@ -149,7 +157,8 @@ def describe(r: dict) -> str:
     head = "machine quiet" if r["quiet"] else "MACHINE NOT QUIET"
     top = ", ".join(f"{n} {c}%" for n, c in r["top_other"][:3]) or "none"
     return (f"{head}: other CPU avg {r['other_avg']}%, p95 {r['other_p95']}%, peak {r['other_peak']}% at "
-            f"{r['other_peak_at']} (busiest others: {top}); system under test {r['sut_avg']}%")
+            f"{r['other_peak_at']} (busiest others: {top}); system under test {r['sut_avg']}% + Docker VM "
+            f"{r['docker_vm_avg']}%")
 
 
 def main() -> None:
