@@ -1,6 +1,6 @@
 # ledger-service
 
-Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testcontainers
+Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Kafka (Redpanda) · Testcontainers
 
 ## What works (MVP, 15 Dec 2026)
 
@@ -68,13 +68,19 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
   ADR: [`0010`](../docs/decisions/0010-action-intents-scoped-tokens-and-ownership.md).
 - **Live audit:** `GET /actuator/ledgeraudit` runs the invariant checks and counts rows in one snapshot
   (used to reconcile every load-test run).
+- **Transactional outbox → Kafka** (`outbox/`, `consumer/`, migration `V6`): every state change writes one event in
+  its own transaction; a relay (`OUTBOX_RELAY=true`) publishes them to Redpanda (`KAFKA_BOOTSTRAP`, default
+  `localhost:19092`, topic `ledger.transfers`), keyed by transfer id, marking rows published only after the broker
+  acknowledges; an example consumer (`LEDGER_CONSUMER=true`) keeps per-account activity and ignores duplicates.
+  `/actuator/ledgeraudit` reports `outboxEvents` and `outboxUnpublished`.
+  ADR: [`0011`](../docs/decisions/0011-transactional-outbox-to-kafka.md).
 - **Docker image** (`Dockerfile`, multi-stage, non-root), built in CI and by the end-to-end demo.
 - **Not yet:** tokens on accounts, transfers and balances (still anonymous; their idempotency owner is a
   placeholder), `ledger:review` on the reviewer endpoints.
 
 ## Tests
 
-72 tests against a real Postgres (Testcontainers):
+83 tests against a real Postgres (Testcontainers), and Redpanda for the outbox:
 
 | Test | Proves |
 |---|---|
@@ -95,6 +101,9 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
 | `IntentApiTest` (6) | Agent proposes, human confirms, hold voided; agent token 403, no token 401, another user 404; 4 confirms at once → one executes; confirm racing cancel (10 rounds) → state, dispute and hold always agree; expiry |
 | `LedgerAuditEndpointTest` | The audit endpoint's counts move with each transfer, and it flags a corrupted book |
 | `TracingTest` | A known `traceparent` reaches the server span, and the risk call forwards it |
+| `OutboxEventsTest` (5) | Every transition writes exactly one event; an event written in a transaction that then rolls back is gone; each transfer's latest event matches its status |
+| `OutboxKafkaTest` (3) | Real Redpanda: consumer totals equal ledger balances; each transfer's events in a valid order; re-sending every event changes nothing; payments work while the broker is paused |
+| `OutboxRelayTest` (3) | Nothing marked published without the broker's acknowledgement; one failed or unanswered send keeps the whole batch unpublished |
 | `PostingServiceTest` (6) | Balanced posting, derived balances, global sum 0, DB rejects unbalanced postings and edits/deletes |
 
 ## Run
@@ -112,5 +121,5 @@ The service runs in UTC by design.
 
 ## Next
 
-Tokens on every endpoint; entries listing. Later: outbox to Kafka, saga, chaos tests, a calibrated amount-aware
-risk decision.
+Tokens on every endpoint; entries listing; the saga (week 4 of January). Later: chaos tests, a calibrated
+amount-aware risk decision.

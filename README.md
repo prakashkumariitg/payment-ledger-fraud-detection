@@ -28,6 +28,7 @@ but can't move money without a human's confirmation. Its code is in
 | Load: with the fraud model | slows down between **50 and 100 payments/s** (at 50/s: p99 median 29.5 ms over 3 runs, 28.1–30.5) | the single Python fraud process is the bottleneck, not the ledger |
 | Load: half of all payments to one payee | median **1.6 s** for everyone | the payee's row lock allows one payment at a time, and waiting payments hold DB connections; 10 busy payees: no effect |
 | After every load run | **0 balance mismatches** (up to 30,542 payments checked per run) | invariant checks + "rows created = payments the test saw succeed" ([`docs/load-test.md`](docs/load-test.md)) |
+| Ledger killed hard mid-load (the outbox relay runs inside it), restarted 12 s later | **0 events lost**: 10,507 events at 200/s, each published and applied once by the consumer; its totals equal the ledger's balances for every account | events are written in the payment's own transaction; delivery is at-least-once, so the consumer deduplicates on event id ([ADR 0011](docs/decisions/0011-transactional-outbox-to-kafka.md)) |
 | End-to-end demo from a fresh clone, one command | **9/9 checks pass**; the AI agent's own attempt to confirm gets **403** | the fraud model holds ₹40,000 → agent explains → human confirms → hold cancelled, money back ([`../0-dev-platform/demo`](../0-dev-platform/demo)) |
 
 Details: [`ledger-service/README.md`](ledger-service/README.md), [`risk-service/README.md`](risk-service/README.md).
@@ -48,8 +49,11 @@ flowchart LR
     intents --> pg
     decider -->|"POST /v1/score<br/>before the DB transaction"| risk["risk-service<br/>(FastAPI + LightGBM)"]
     risk --> redis[("Redis<br/>live features")]
-    outbox["Outbox to Kafka, saga<br/>planned"]:::planned
-    pg -.- outbox
+    pg -->|"outbox rows, same transaction"| relay["Outbox relay<br/>polls, waits for acks"]
+    relay -->|"key = transfer id"| kafka[("Redpanda<br/>ledger.transfers")]
+    kafka --> consumer["Example consumer<br/>dedupes on event id"]
+    saga["Saga<br/>planned"]:::planned
+    kafka -.- saga
     classDef planned stroke-dasharray: 5 5,color:#777
 ```
 
@@ -57,7 +61,7 @@ flowchart LR
 
 | Folder | Stack | What it does |
 |---|---|---|
-| `ledger-service/` | Java 21, Spring Boot, Postgres | Accounts, balanced double-entry postings, idempotent transfers, holds, reversals |
+| `ledger-service/` | Java 21, Spring Boot, Postgres, Kafka | Accounts, balanced double-entry postings, idempotent transfers, holds, reversals, outbox events |
 | `risk-service/` | Python, FastAPI, LightGBM, Redis | Live features and approve/hold/block decisions with reasons |
 
 ## Planned milestones
@@ -72,9 +76,10 @@ flowchart LR
 | Ledger → risk call with 50 ms timeout and rules fallback | ✅ 23 Dec |
 | k6 load test: TPS, p50/p99, zero balance mismatches | ✅ 29 Dec (done 14 Dec) |
 | Action intents, disputes, scoped tokens, ownership (minimal, for the demo) | ✅ 30 Dec (done 15 Dec) |
-| Outbox → Kafka, saga, chaos tests, drift monitoring | Jan–Feb |
+| Outbox → Kafka (Redpanda), idempotent consumer | ✅ 4–10 Jan (done 16 Dec) |
+| Saga, chaos tests, drift monitoring | Jan–Feb |
 
-Shared services (Postgres, Redis) come from [`../0-dev-platform`](../0-dev-platform).
+Shared services (Postgres, Redis, Redpanda) come from [`../0-dev-platform`](../0-dev-platform).
 
 ## Limitations
 
@@ -82,7 +87,9 @@ Shared services (Postgres, Redis) come from [`../0-dev-platform`](../0-dev-platf
   data with known fraud patterns. It has never seen real fraud; real PR-AUC would be lower.
 - **One laptop.** k6, the services and the databases share 16 CPUs, so throughput numbers are lower bounds for
   this machine. The two headline rates ran 3× each on fresh databases (16 Dec); the other rates ran once. One of
-  the three ledger-alone runs stalled for 0.64 s, cause not yet found. Next: run k6 on another machine.
+  the three ledger-alone runs stalled for 0.64 s, cause not yet found. Some earlier runs overlapped other work on
+  the same laptop, so every load number is being re-measured with a quiet-machine check
+  ([`scripts/machine_watch.py`](scripts/machine_watch.py)). Next: run k6 on another machine.
 - **The fraud service is the bottleneck.** One Python process: the knee drops from 200–400/s (ledger alone) to
   50–100/s. The breaker opens after 5 failures in a row, so a short load step trips it. Next: more processes, and
   a failure-rate breaker.
@@ -91,7 +98,10 @@ Shared services (Postgres, Redis) come from [`../0-dev-platform`](../0-dev-platf
 - **Auth is partial.** Tokens are checked only on action intents and disputes. Accounts, transfers and balances
   still accept anonymous calls, and the reviewer endpoints don't check `ledger:review`. Tokens are static dev
   tokens ([ADR 0010](docs/decisions/0010-action-intents-scoped-tokens-and-ownership.md)). January.
-- **Not built yet:** outbox to Kafka, saga, chaos tests, drift monitoring (January–February).
+- **Outbox limits.** Delivery is at-least-once (consumers must deduplicate); events can be up to ~100 ms late, more
+  during a broker outage; per-transfer order assumes one relay; a poison message would block its partition (no
+  dead-letter topic yet); the example consumer shares the ledger's database.
+- **Not built yet:** saga, chaos tests, drift monitoring (January–February).
 
 ## Design decisions
 
