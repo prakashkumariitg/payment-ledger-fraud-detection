@@ -61,3 +61,19 @@ never created a row. Raw rows: `load/results/runs.jsonl`.
 - Repeat runs (3×, alternating) for spread; separate machines for k6 and services.
 - Risk service capacity: workers/processes, thread settings, then re-test the step.
 - The destination-lock question and a `lock_timeout`, re-run the 1-hot-payee case.
+
+## Gate re-run (16 Dec 2026, on the latest code)
+
+The MVP gate was re-run on new code (intents, migration V5, the metrics-export fix). The two headline rates:
+
+| Run | Target | Achieved | p50 | p95 | p99 | Dropped | Risk fallbacks | Books |
+|---|---|---|---|---|---|---|---|---|
+| with risk | 50/s | 50.0/s | 23.2 ms | 25.0 | **28.6** (14 Dec: 72.7) | 0 | **0** (14 Dec: 15 timeouts) | ✅ exact |
+| without risk | 200/s | 200.0/s | 19.8 | 27.0 | **44.5** (14 Dec: 23.6) | 0 | (rules) | ✅ exact |
+
+**What this says:** correctness reproduced exactly: 0 mismatches, every row accounted for. The p99s moved in
+*opposite* directions between the two days (with risk: 2.5× better; ledger alone: 1.9× worse), so a single run gives
+a point, not a value. Possible causes, none tested: run-to-run noise, other work on the same laptop, a larger
+database (~150k transfers from earlier runs), and the metrics-export fix. Until repeats exist, quote ranges: ledger
+alone 200/s at p99 24–45 ms; with risk 50/s at p99 29–73 ms.
+

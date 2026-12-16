@@ -24,8 +24,8 @@ but can't move money without a human's confirmation. Its code is in
 | Fraud check latency, laptop | **p99 11 ms** over HTTP (5.5 ms inside the service) | the ledger waits at most 50 ms, then decides by rules |
 | Fraud service killed while payments flow | **every payment still completes** (~30 ms, decided by rules) | after 5 failures in a row the ledger stops calling it; it starts again by itself when the service is back |
 | One payment, traced through Java and Python | **39 ms** in the ledger, of which 11.5 ms the fraud call | the first call after startup used 38 of the 50 ms budget (cold start) |
-| Load: the ledger alone | **200 payments/s with p99 23.6 ms** | one laptop runs everything; fraud check off; 60 s; one run |
-| Load: with the fraud model | slows down between **50 and 100 payments/s** (p99 73 ms at 50/s) | the single Python fraud process is the bottleneck, not the ledger |
+| Load: the ledger alone | **200 payments/s, p99 24–45 ms** (two runs: 23.6 and 44.5 ms) | one laptop runs everything; fraud check off; 60 s each; two runs disagree by 2×, so this is a range, not a value |
+| Load: with the fraud model | slows down between **50 and 100 payments/s** (p99 29–73 ms at 50/s over two runs) | the single Python fraud process is the bottleneck, not the ledger |
 | Load: half of all payments to one payee | median **1.6 s** for everyone | the payee's row lock allows one payment at a time, and waiting payments hold DB connections; 10 busy payees: no effect |
 | After every load run | **0 balance mismatches** (up to 30,542 payments checked per run) | invariant checks + "rows created = payments the test saw succeed" ([`docs/load-test.md`](docs/load-test.md)) |
 | End-to-end demo from a fresh clone, one command | **9/9 checks pass**; the AI agent's own attempt to confirm gets **403** | the fraud model holds ₹40,000 → agent explains → human confirms → hold cancelled, money back ([`../0-dev-platform/demo`](../0-dev-platform/demo)) |
@@ -81,7 +81,8 @@ Shared services (Postgres, Redis) come from [`../0-dev-platform`](../0-dev-platf
 - **Synthetic data.** The fraud model (PR-AUC 0.94 on a later time period) was trained and tested on generated
   data with known fraud patterns. It has never seen real fraud; real PR-AUC would be lower.
 - **One laptop.** k6, the services and the databases share 16 CPUs, so throughput numbers are lower bounds for
-  this machine. Each load-test rate ran once. Next: repeat 3×, and run k6 on another machine.
+  this machine. The two headline rates ran twice (16 Dec re-run) and their p99s differed by up to 2.5×; the other
+  rates ran once. Next: repeat 3×, and run k6 on another machine.
 - **The fraud service is the bottleneck.** One Python process: the knee drops from 200–400/s (ledger alone) to
   50–100/s. The breaker opens after 5 failures in a row, so a short load step trips it. Next: more processes, and
   a failure-rate breaker.
