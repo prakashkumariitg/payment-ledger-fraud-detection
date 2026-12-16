@@ -61,7 +61,7 @@ transfer (an atomic write) runs **after the response is sent**, on its own conne
   score after a quiet spell into a 503. A failed recording is now logged and marked on the span; the decision stands.
   ADR [`0009`](../docs/decisions/0009-record-scores-off-the-request-path.md).
 - **Redis down (reads fail):** 503 `unavailable`, never a score from empty history (every account would look brand new). The
-  ledger then uses its rules fallback (23 Dec).
+  ledger then decides by its rules fallback.
 - **Concurrency:** two transfers from one account scored at the same moment may each miss the other in velocity
   counts by one. Acceptable for a risk estimate; the ledger's balance uses row locks because there it is not.
 

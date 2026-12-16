@@ -2,7 +2,7 @@
 
 Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testcontainers
 
-## What works so far (20 Dec 2026)
+## What works (MVP, 15 Dec 2026)
 
 - **HTTP API** matching `contracts/ledger-openapi.yaml`: `POST /v1/accounts`, `GET /v1/accounts/{id}`,
   `GET /v1/accounts/{id}/balance`, `POST /v1/transfers`, `GET /v1/transfers`, `GET /v1/transfers/{id}`. snake_case JSON; errors are
@@ -57,11 +57,24 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
   `TRACING_EXPORT=true` (Jaeger in `../../0-dev-platform`); sampling 100% (Spring's default is 10%).
   `TracingTest` sends a payment with a known `traceparent` and checks both directions (mutation-checked).
   ADR: [`0008`](../docs/decisions/0008-distributed-tracing.md).
-- Not yet: auth (the idempotency owner is a placeholder until then).
+- **Action intents and disputes** (`intent/`): the AI agent proposes a dispute, only a human confirms it.
+  - Bearer tokens (dev: static, from `LEDGER_TOKENS`, stored as SHA-256), each acting for one user (`owner_id` on
+    accounts) with scopes. 401 then 403, before the request is looked at; the agent's token lacks
+    `intents:confirm`.
+  - Someone else's intent, dispute or transfer is 404, not 403.
+  - Confirm is one transaction: lock the intent row, re-check, open the dispute, void the hold if the payer
+    disputes a live hold, mark executed; state changes are also conditional UPDATEs.
+  - The summary the human sees is written by the ledger; the model's text is never in it.
+  ADR: [`0010`](../docs/decisions/0010-action-intents-scoped-tokens-and-ownership.md).
+- **Live audit:** `GET /actuator/ledgeraudit` runs the invariant checks and counts rows in one snapshot
+  (used to reconcile every load-test run).
+- **Docker image** (`Dockerfile`, multi-stage, non-root), built in CI and by the end-to-end demo.
+- **Not yet:** tokens on accounts, transfers and balances (still anonymous; their idempotency owner is a
+  placeholder), `ledger:review` on the reviewer endpoints.
 
 ## Tests
 
-64 tests against a real Postgres (Testcontainers):
+72 tests against a real Postgres (Testcontainers):
 
 | Test | Proves |
 |---|---|
@@ -79,6 +92,9 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Testconta
 | `TransferListApiTest` (10) | Newest first, both directions, status filter; paging visits every transfer exactly once even when a new one arrives midway; bad `limit`/`status`/cursor/account → 400 |
 | `ResilientRiskDeciderTest` (10) | Fault injection with a fake risk service: slow (200 ms) / 500 / 503 / garbage / 400 / down → payment still completes via rules in < 1 s; model hold stored with reasons; request matches the contract; breaker opens then one trial closes it; 400s never open it; rules hold a burst |
 | `CircuitBreakerTest` (6) | State machine on a hand-moved clock; "in a row" not "in total"; failed trial reopens; a 400 trial can't leave it stuck; 50 threads at cool-down end get exactly 1 trial |
+| `IntentApiTest` (6) | Agent proposes, human confirms, hold voided; agent token 403, no token 401, another user 404; 4 confirms at once → one executes; confirm racing cancel (10 rounds) → state, dispute and hold always agree; expiry |
+| `LedgerAuditEndpointTest` | The audit endpoint's counts move with each transfer, and it flags a corrupted book |
+| `TracingTest` | A known `traceparent` reaches the server span, and the risk call forwards it |
 | `PostingServiceTest` (6) | Balanced posting, derived balances, global sum 0, DB rejects unbalanced postings and edits/deletes |
 
 ## Run
@@ -96,4 +112,5 @@ The service runs in UTC by design.
 
 ## Next
 
-k6 load test (29 Dec), entries listing, auth (January). Later: a calibrated, amount-aware risk decision.
+Tokens on every endpoint; entries listing. Later: outbox to Kafka, saga, chaos tests, a calibrated amount-aware
+risk decision.
