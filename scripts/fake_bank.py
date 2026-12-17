@@ -12,11 +12,12 @@ import random
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import ClassVar
 
 
 class Bank(BaseHTTPRequestHandler):
-    outcomes: dict[str, dict] = {}
-    stats = {"requests": 0, "repeats": 0, "answer_lost": 0, "not_processed": 0}
+    outcomes: ClassVar[dict[str, dict]] = {}
+    stats: ClassVar[dict[str, int]] = {"requests": 0, "repeats": 0, "answer_lost": 0, "not_processed": 0}
     lock = threading.Lock()
     faults = 0.0
     rng = random.Random(7)
