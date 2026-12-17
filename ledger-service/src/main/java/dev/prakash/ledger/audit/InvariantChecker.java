@@ -4,6 +4,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import dev.prakash.ledger.account.Account;
+
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
@@ -94,6 +96,41 @@ public class InvariantChecker {
                                 + rs.getLong("available")
                         : null)
                 .list().stream().filter(Objects::nonNull)
+                .forEach(violations::add);
+
+        // 6. The payout clearing account holds exactly the payouts in flight: reserved, not yet settled or refunded.
+        //    A lost, doubled or half-done saga step shows up here.
+        jdbc.sql("""
+                SELECT (SELECT COALESCE(SUM(CASE direction WHEN 'credit' THEN amount ELSE -amount END), 0)
+                          FROM journal_entries WHERE account_id = :clearing) AS balance,
+                       (SELECT COALESCE(SUM(p.amount), 0) FROM payouts p
+                         WHERE p.state IN ('charging_fee', 'sending', 'settling', 'refunding_fee', 'refunding')
+                            OR (p.state = 'awaiting_review' AND EXISTS (   -- approved, the saga not yet woken
+                                SELECT 1 FROM transfers t WHERE t.id = p.reserve_transfer_id AND t.status = 'posted'))
+                       ) AS in_flight
+                """).param("clearing", Account.PAYOUT_CLEARING_ID)
+                .query((rs, n) -> rs.getLong("balance") != rs.getLong("in_flight")
+                        ? "payout clearing holds " + rs.getLong("balance") + " but payouts in flight total "
+                                + rs.getLong("in_flight")
+                        : null)
+                .list().stream().filter(Objects::nonNull)
+                .forEach(violations::add);
+
+        // 7. A finished payout is all or nothing for the customer: completed = they paid amount + fee exactly once;
+        //    failed = every paisa came back. Counted from the entries of the payout's own transfers.
+        jdbc.sql("""
+                SELECT p.id, p.state, paid.net FROM payouts p
+                 CROSS JOIN LATERAL (
+                       SELECT COALESCE(SUM(CASE e.direction WHEN 'debit' THEN e.amount ELSE -e.amount END), 0) AS net
+                         FROM payout_steps s JOIN journal_entries e
+                           ON e.transfer_id = s.transfer_id AND e.account_id = p.source_account_id
+                        WHERE s.payout_id = p.id) paid
+                 WHERE (p.state = 'completed' AND paid.net <> p.amount + p.fee)
+                    OR (p.state = 'failed' AND paid.net <> 0)
+                """)
+                .query((rs, n) -> rs.getString("state") + " payout " + rs.getString("id") + " took "
+                        + rs.getLong("net") + " from the customer")
+                .list()
                 .forEach(violations::add);
 
         return violations;

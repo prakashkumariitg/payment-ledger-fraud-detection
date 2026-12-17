@@ -86,6 +86,10 @@ def redis_from_url(url: str, timeout_s: float = 0.02) -> redis.Redis:
 # (reads ~2 ms), which made every first score after a quiet spell a 503 (Gate D2 finding, 14 Dec).
 WRITE_TIMEOUT_S = 0.5
 
+# One row per request: LightGBM's default (a thread per core) spends more on coordinating threads than on the
+# prediction. At 100 payments/s one thread cut the payment p99 from 72 to 27 ms (docs/load-test.md, 17 Dec).
+PREDICT_THREADS = 1
+
 
 def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = None,
                write_client: redis.Redis | None = None) -> FastAPI:
@@ -135,12 +139,12 @@ def create_app(model_dir: Path = MODEL_DIR, redis_client: redis.Redis | None = N
 
         row = np.array([[features[n] for n in FEATURE_NAMES]], dtype=float)
         with TRACER.start_as_current_span("risk.predict"):
-            p = float(model.booster.predict(row)[0])
+            p = float(model.booster.predict(row, num_threads=PREDICT_THREADS)[0])
             decision = model.decide(p)
         reasons = []
         if decision != "approve":   # SHAP costs ~2 ms (20x the prediction), so only when reasons are shown
             with TRACER.start_as_current_span("risk.explain"):
-                contributions = model.booster.predict(row, pred_contrib=True)[0][:-1]   # last column: bias
+                contributions = model.booster.predict(row, pred_contrib=True, num_threads=PREDICT_THREADS)[0][:-1]   # last column: bias
                 reasons = explain.reasons(features, list(contributions), FEATURE_NAMES)
         # decision facts only: no account ids or amounts on spans
         server_span.set_attribute("risk.decision", decision)

@@ -28,6 +28,7 @@ the risk call. Separate logs can't show where one payment's time went, or link a
   startup spent 37.8 ms on it, close to the 50 ms timeout, even with the warm-up call: 15.1 ms inside the risk
   service (its first scoring request), ~23 ms not yet explained (JDK client, JIT, first-request setup?).
   Follow-up: measure, then decide whether the warm-up should score a dummy request.
+- 18 Dec, after limiting LightGBM to one thread: median of 6 warm payments 33 ms, risk call 9.0 ms (3.8 ms inside).
 - Log lines carry `[traceId-spanId]`: a fallback WARN leads straight to the trace with the failed client span.
 - The seed script's transfers now meet the real model, which holds brand-new demo accounts; the seed releases
   holds through the normal review endpoint and says so.

@@ -225,3 +225,20 @@ def test_score_joins_the_callers_trace(client, spans):
     assert {"risk.features", "risk.predict", "risk.record"} <= names
     assert server.attributes["risk.decision"] == response.json()["decision"]
     assert not any("acc_" in str(v) for s in finished for v in s.attributes.values())   # no account ids
+
+
+def test_every_prediction_runs_on_one_thread(client, monkeypatch):
+    """LightGBM's default (a thread per core) starved Redis on the same machine: 27 of 22,955 requests got a 503,
+    against 0 of 55,838 with one thread (docs/load-test.md). Both calls must say so: the score and the reasons."""
+    booster, seen = client.app.state.model.booster, []
+
+    class Spy:
+        def predict(self, row, **kwargs):
+            seen.append((kwargs.get("pred_contrib", False), kwargs.get("num_threads")))
+            return booster.predict(row, **kwargs)
+
+    monkeypatch.setattr(client.app.state.model, "booster", Spy())
+    for n in range(12):                                        # a burst to new payees: some held, so reasons run too
+        assert client.post("/v1/score", json=body(n, dst=2 + n, amount=900_000)).status_code == 200
+    assert {contrib for contrib, _ in seen} == {False, True}
+    assert {threads for _, threads in seen} == {1}

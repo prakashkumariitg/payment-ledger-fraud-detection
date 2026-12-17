@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 
 import dev.prakash.ledger.account.Account;
+import dev.prakash.ledger.payout.Payout;
 import dev.prakash.ledger.posting.Transfer;
 
 import jakarta.validation.constraints.NotBlank;
@@ -37,6 +38,30 @@ public final class Dtos {
             @NotNull String currency,
             @Size(max = 500) String description,
             Map<String, String> metadata) {
+    }
+
+    public record CreatePayoutRequest(
+            @NotBlank String sourceAccountId,
+            @NotBlank @Pattern(regexp = "^[A-Za-z0-9-]{4,34}$", message = "must be 4-34 letters, digits or dashes")
+            String bankAccount,
+            @NotNull @Positive Long amount,
+            @NotNull String currency) {
+    }
+
+    /** {@code status} is for customers; {@code step} says exactly where the saga is. */
+    public record PayoutResponse(
+            String id, String sourceAccountId, String bankAccount, long amount, long fee, String currency,
+            String status, String step, String failureCode, Map<String, String> transfers,
+            OffsetDateTime createdAt, OffsetDateTime updatedAt) {
+
+        static PayoutResponse from(Payout p, Map<String, String> transfers) {
+            String status = switch (p.state()) {
+                case COMPLETED, FAILED, AWAITING_REVIEW -> p.state().db();
+                default -> "processing";
+            };
+            return new PayoutResponse(p.id(), p.sourceAccountId(), p.bankAccount(), p.amount(), p.fee(), p.currency(),
+                    status, p.state().db(), p.failureCode(), transfers, p.createdAt(), p.updatedAt());
+        }
     }
 
     public record AccountResponse(

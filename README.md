@@ -23,12 +23,13 @@ but can't move money without a human's confirmation. Its code is in
 | What the fraud decisions cost over those 9 test days | **₹60k** with cut-offs chosen by cost | rules: ₹2.5 lakh; approving everything: ₹27 lakh; costs are my written assumptions (a review ₹50, a missed fraud its amount) |
 | Fraud check latency, laptop | **p99 11 ms** over HTTP (5.5 ms inside the service) | the ledger waits at most 50 ms, then decides by rules |
 | Fraud service killed while payments flow | **every payment still completes** (~30 ms, decided by rules) | after 5 failures in a row the ledger stops calling it; it starts again by itself when the service is back |
-| One payment, traced through Java and Python | **39 ms** in the ledger, of which 11.5 ms the fraud call | the first call after startup used 38 of the 50 ms budget (cold start) |
+| One payment, traced through Java and Python | **33 ms** in the ledger (median of 6), of which 9 ms the fraud call | the first call after startup used 38 of the 50 ms budget (cold start) |
 | Load: the ledger alone | **400 payments/s, p99 median 35.9 ms**; 200/s: 23.8 ms (3 runs each, quiet machine) | one laptop runs everything; fraud check off; 60 s each, fresh database each. An earlier 400/s run gave 369 ms while another program shared the CPU |
 | Load: with the fraud model | slows down between **100 and 200 payments/s** (100/s: p99 median 72 ms; with the model on one thread **27 ms**) | the single Python fraud process is the bottleneck, not the ledger; LightGBM's default of one thread per core contends with everything else on the laptop |
 | Load: half of all payments to one payee | median **1.8 s** for everyone | the payee's row lock allows one payment at a time, and waiting payments hold DB connections; 10 busy payees: no effect |
 | After every load run | **0 balance mismatches** (up to 30,542 payments checked per run) | invariant checks + "rows created = payments the test saw succeed" ([`docs/load-test.md`](docs/load-test.md)) |
 | Ledger killed hard mid-load (the outbox relay runs inside it), restarted 12 s later | **0 events lost**: 10,507 events at 200/s, each published and applied once by the consumer; its totals equal the ledger's balances for every account | events are written in the payment's own transaction; delivery is at-least-once, so the consumer deduplicates on event id ([ADR 0011](docs/decisions/0011-transactional-outbox-to-kafka.md)) |
+| Payouts to an outside bank (saga): ledger killed hard 3 times mid-run, bank misbehaving on 30% of requests | 300 payouts: **the bank paid exactly the 230 completed ones, once each**; the 70 failed ones got every paisa back; 0 wrong balances | 78 bank answers were lost *after* the bank had acted: the saga asks again with the same reference and never guesses ([`scripts/payout_kill_test.py`](scripts/payout_kill_test.py)) |
 | End-to-end demo from a fresh clone, one command | **9/9 checks pass**; the AI agent's own attempt to confirm gets **403** | the fraud model holds ₹40,000 → agent explains → human confirms → hold cancelled, money back ([`../0-dev-platform/demo`](../0-dev-platform/demo)) |
 
 Details: [`ledger-service/README.md`](ledger-service/README.md), [`risk-service/README.md`](risk-service/README.md).
@@ -52,16 +53,17 @@ flowchart LR
     pg -->|"outbox rows, same transaction"| relay["Outbox relay<br/>polls, waits for acks"]
     relay -->|"key = transfer id"| kafka[("Redpanda<br/>ledger.transfers")]
     kafka --> consumer["Example consumer<br/>dedupes on event id"]
-    saga["Saga<br/>planned"]:::planned
-    kafka -.- saga
-    classDef planned stroke-dasharray: 5 5,color:#777
+    saga["Payout saga<br/>state saved with each step,<br/>compensates or retries"]
+    saga --> posting
+    kafka -->|"hold resolved: wake up"| saga
+    saga -->|"same reference every time"| bank["Outside bank<br/>(fake, over HTTP)"]
 ```
 
 ## Structure
 
 | Folder | Stack | What it does |
 |---|---|---|
-| `ledger-service/` | Java 21, Spring Boot, Postgres, Kafka | Accounts, balanced double-entry postings, idempotent transfers, holds, reversals, outbox events |
+| `ledger-service/` | Java 21, Spring Boot, Postgres, Kafka | Accounts, balanced double-entry postings, idempotent transfers, holds, reversals, outbox events, payout saga |
 | `risk-service/` | Python, FastAPI, LightGBM, Redis | Live features and approve/hold/block decisions with reasons |
 
 ## Planned milestones
@@ -77,7 +79,8 @@ flowchart LR
 | k6 load test: TPS, p50/p99, zero balance mismatches | ✅ 29 Dec (done 14 Dec) |
 | Action intents, disputes, scoped tokens, ownership (minimal, for the demo) | ✅ 30 Dec (done 15 Dec) |
 | Outbox → Kafka (Redpanda), idempotent consumer | ✅ 4–10 Jan (done 16 Dec) |
-| Saga, chaos tests, drift monitoring | Jan–Feb |
+| Payout saga with compensation, crash-tested | ✅ 25–31 Jan (done 18 Dec) |
+| Chaos tests, drift monitoring | Feb |
 
 Shared services (Postgres, Redis, Redpanda) come from [`../0-dev-platform`](../0-dev-platform).
 
@@ -100,7 +103,10 @@ Shared services (Postgres, Redis, Redpanda) come from [`../0-dev-platform`](../0
 - **Outbox limits.** Delivery is at-least-once (consumers must deduplicate); events can be up to ~100 ms late, more
   during a broker outage; per-transfer order assumes one relay; a poison message would block its partition (no
   dead-letter topic yet); the example consumer shares the ledger's database.
-- **Not built yet:** saga, chaos tests, drift monitoring (January–February).
+- **Payout limits.** The bank is a fake I wrote; the saga relies on its contract (one payment per reference, same
+  answer on repeats) and has no reconciliation against a bank statement. Four workers wait out 2 s timeouts, so a bad
+  bank slows every payout. A payout stuck at "unknown" only logs a warning; there is no operator tool.
+- **Not built yet:** chaos tests, drift monitoring (February).
 
 ## Design decisions
 

@@ -63,13 +63,34 @@ public class PostingService {
 
     /** Creates a transfer: asks the fraud check first, then posts, holds or blocks it. */
     public PostedTransfer post(PostTransferCommand cmd) {
-        validate(cmd);
+        if (Account.isInternal(cmd.sourceAccountId()) || Account.isInternal(cmd.destinationAccountId())) {
+            throw LedgerException.validation("the payout accounts can't be used in transfers; create a payout");
+        }
         // The id exists before the fraud check: the risk service keys its answer (and its retry handling) on it.
         String transferId = Ids.newTransferId();
-        // No locks held during this call: it may take up to the 50 ms timeout.
-        RiskDecision decision = risk.decide(new RiskRequest(transferId, cmd.sourceAccountId(),
-                cmd.destinationAccountId(), cmd.amount(), cmd.currency(), Instant.now()));
+        RiskDecision decision = assess(transferId, cmd);
         return tx.execute(status -> record(transferId, cmd, decision));
+    }
+
+    /** The fraud check alone. Call it with no locks held: it may take up to the 50 ms timeout. */
+    public RiskDecision assess(String transferId, PostTransferCommand cmd) {
+        validate(cmd);
+        return risk.decide(new RiskRequest(transferId, cmd.sourceAccountId(), cmd.destinationAccountId(),
+                cmd.amount(), cmd.currency(), Instant.now()));
+    }
+
+    /** Second half of {@link #post} for the payout saga: joins its transaction, with a decision made before it. */
+    @Transactional
+    public PostedTransfer postAssessed(String transferId, PostTransferCommand cmd, RiskDecision decision) {
+        return record(transferId, cmd, decision);
+    }
+
+    /** A movement the ledger itself makes (payout fee, settlement): no fraud check. Joins the caller's transaction. */
+    @Transactional
+    public PostedTransfer postInternal(String source, String destination, long amount, String description) {
+        PostTransferCommand cmd = new PostTransferCommand(source, destination, amount, "INR", description);
+        validate(cmd);
+        return record(Ids.newTransferId(), cmd, null);
     }
 
     private PostedTransfer record(String transferId, PostTransferCommand cmd, RiskDecision decision) {
@@ -80,14 +101,14 @@ public class PostingService {
             throw new LedgerException("currency_mismatch", "both accounts must hold " + cmd.currency());
         }
 
-        if (decision.isBlock()) {   // recorded for the audit trail; no money moves, so no funds check
+        if (decision != null && decision.isBlock()) {   // recorded for the audit trail; no money moves, so no funds check
             transfers.insert(newTransfer(transferId, cmd, "blocked", decision));
             outbox.recordTransferEvent(transferId);
             return new PostedTransfer(transfers.findById(transferId).orElseThrow(), List.of());
         }
 
         requireAvailable(source, cmd.amount());
-        if (decision.isHold()) {    // reserve: counted in pending_debits until posted, voided or expired
+        if (decision != null && decision.isHold()) {    // reserve: counted in pending_debits until posted, voided or expired
             transfers.insert(newTransfer(transferId, cmd, "held", decision), holdFor);
             outbox.recordTransferEvent(transferId);
             return new PostedTransfer(transfers.findById(transferId).orElseThrow(), List.of());

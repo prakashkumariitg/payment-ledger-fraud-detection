@@ -130,7 +130,28 @@ All 36 runs: books consistent, every row accounted for, 0 errors.
 - **The fraud service's knee is between 100 and 200/s, not 50–100/s.** At 100/s the default threading gives
   p99 72 ms and 14 fallbacks; with LightGBM on one thread, 27 ms and 0 fallbacks, 3 runs each with tight ranges.
   Each prediction is tiny, so spreading it across 16 threads costs more in coordination than it saves.
-  Next: make one thread the default and re-measure 200/s.
+  Since 18 Dec one thread is the service's default (next section).
 - **The outbox costs ~2 ms at p99** at 200/s (26.0 vs 23.8 ms; p50 18.4 vs 17.6): one extra INSERT per state
   change, inside the same transaction.
 - One hot payee still collapses latency (p50 1.8 s): a real limit, not noise.
+
+## The 503s, and one prediction thread as the default (18 Dec 2026)
+
+In the overnight bench one score request got a 503: its Redis read took longer than the 20 ms limit. Redis's log showed
+nothing at that moment. Scoring back to back for 4 minutes per run, with two separate processes timing Redis
+and the clock:
+
+| LightGBM threads | Requests | 503s | p50 | p99 | Redis stalls > 18 ms, seen by the separate process |
+|---|---|---|---|---|---|
+| 1 | 27,986 | 0 | 8.5 ms | 11.7 ms | (not measured separately) |
+| default (one per core) | 22,955 | **27** | 10.4 | 18.1 | 45 |
+| 1 | 27,852 | 0 | 8.5 | 11.5 | 0 |
+
+So the cause is the default threading, not Redis. Likely mechanism (not proven): LightGBM's idle threads keep spinning
+between requests and take CPU from Redis's container. Predictions are identical with one thread (difference 0.0
+over 2,000 rows). `PREDICT_THREADS = 1` is now the default, with a test.
+
+**Not yet re-measured properly:** one run per rate so far, on a laptop in use (failed the quiet check): 100/s p99
+28 ms; 200/s p99 60 ms (was 968); **400/s worse than before** (p50 2.4 s, 240/s achieved). Possible reason at 400/s: the
+breaker opens less often, so more payments wait for the saturated service. Three quiet runs each are needed
+before quoting any of these.

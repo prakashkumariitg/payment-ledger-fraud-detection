@@ -23,6 +23,10 @@ public final class Ids {
         return "dsp_" + UlidCreator.getMonotonicUlid();
     }
 
+    public static String newPayoutId() {
+        return "pay_" + UlidCreator.getMonotonicUlid();
+    }
+
     public static String newTransferId() {
         return "trf_" + UlidCreator.getMonotonicUlid();
     }

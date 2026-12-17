@@ -78,9 +78,14 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Kafka (Re
 - **Not yet:** tokens on accounts, transfers and balances (still anonymous; their idempotency owner is a
   placeholder), `ledger:review` on the reviewer endpoints.
 
+- **Payout saga** (`payout/`, migration `V7`, ADR [`0012`](../docs/decisions/0012-payout-saga.md)): reserve → fee → outside
+  bank → settle. Each step and the next state commit together. A definite "no" before the bank pays is compensated in
+  reverse order; after it, steps are only retried; an unknown answer is asked again with the same reference.
+  `POST /v1/payouts` (202), `GET /v1/payouts/{id}`. Try it with `python ../scripts/fake_bank.py --faults 0.3`.
+
 ## Tests
 
-83 tests against a real Postgres (Testcontainers), and Redpanda for the outbox:
+120 tests against a real Postgres (Testcontainers), Redpanda for the outbox, and a fake bank over HTTP:
 
 | Test | Proves |
 |---|---|
@@ -104,6 +109,8 @@ Java 21 · Spring Boot 4.2 · PostgreSQL 16 · Flyway · JdbcClient · Kafka (Re
 | `OutboxEventsTest` (5) | Every transition writes exactly one event; an event written in a transaction that then rolls back is gone; each transfer's latest event matches its status |
 | `OutboxKafkaTest` (3) | Real Redpanda: consumer totals equal ledger balances; each transfer's events in a valid order; re-sending every event changes nothing; payments work while the broker is paused |
 | `OutboxRelayTest` (3) | Nothing marked published without the broker's acknowledgement; one failed or unanswered send keeps the whole batch unpublished |
+| `PayoutSagaTest` (34) | Each saga step failed in turn; a crash just before each of the 7 commits; 8 bank faults over real HTTP; outdated and competing workers. After every case: audit clean, clearing zero, the bank paid only completed payouts. 10 mutations of the safety rules, all caught |
+| `PayoutApiAndEventsTest` (3) | HTTP in → workers → relay → real Redpanda → HTTP bank; approving a held payout wakes it by event; ordinary transfers can't touch the payout accounts |
 | `PostingServiceTest` (6) | Balanced posting, derived balances, global sum 0, DB rejects unbalanced postings and edits/deletes |
 
 ## Run
@@ -121,5 +128,5 @@ The service runs in UTC by design.
 
 ## Next
 
-Tokens on every endpoint; entries listing; the saga (week 4 of January). Later: chaos tests, a calibrated
+Tokens on every endpoint; entries listing. Later: chaos tests, a calibrated
 amount-aware risk decision.
